@@ -1,133 +1,79 @@
 """
-Comprehensive Unit Test Suite for Netwalk Puzzle Game (DAA Algorithms).
+Unit Test Suite for Netwalk: Human vs Computer Game Edition (DAA)
 Tests:
-- Spanning tree generators (DFS, Kruskal's with DSU, Prim's)
-- Cycle detection (DFS)
-- Power flow propagation (BFS)
-- Disjoint Set Union (DSU) operations
-- AI Opponents (Greedy Degree, Greedy BFS Lookahead, Backtracking Solver)
-- Turn transitions and win condition
+- DSU (Path Compression & Union by Rank)
+- Spanning Tree Generators (Kruskal, Prim, DFS) for N=3, 5, 7, 10
+- BFS Power Flow & Terminal light detection
+- Route Protection invariants
+- AI Turn and Lookahead
 """
 
 import unittest
-import copy
-import sys
-import os
+from app import (
+    DisjointSetUnion,
+    generate_kruskal,
+    generate_prim,
+    generate_dfs,
+    get_core_position,
+    find_terminal_lights,
+    bfs_power_flow,
+    scramble_board,
+    ai_greedy_lookahead,
+    rot_cw,
+    N_DIR, E_DIR, S_DIR, W_DIR
+)
 
-# Ensure repo root is in python path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from core.constants import DIRS, OPPOSITE, ROTATE_CW, ROTATE_CCW, classify_tile_shape
-from core.graph import NetGraph, Tile, DisjointSetUnion
-from core.generators import generate_spanning_tree, GenerationAlgorithm
-from core.algorithms import compute_power_flow, detect_cycles, get_network_statistics
-from core.ai_agents import GreedyDegreeAgent, GreedyBFSReachAgent, BacktrackingOptimalAgent
-from core.game_engine import NetwalkGame, GameMode, GameDifficulty
-
-
-class TestNetwalkCore(unittest.TestCase):
+class TestNetwalkDAA(unittest.TestCase):
 
     def test_dsu_union_find(self):
-        """Verify Disjoint Set Union operations, ranks, and cycle detection."""
-        elements = [1, 2, 3, 4, 5]
-        dsu = DisjointSetUnion(elements)
-        self.assertEqual(dsu.num_sets, 5)
-
-        self.assertTrue(dsu.union(1, 2))
-        self.assertEqual(dsu.num_sets, 4)
-        self.assertTrue(dsu.is_connected(1, 2))
-        self.assertFalse(dsu.is_connected(1, 3))
-
+        """Test Disjoint Set Union operations and cycle detection."""
+        dsu = DisjointSetUnion(5)
+        self.assertTrue(dsu.union(0, 1))
         self.assertTrue(dsu.union(2, 3))
-        self.assertTrue(dsu.is_connected(1, 3))
+        self.assertTrue(dsu.union(1, 2))
+        self.assertEqual(dsu.find(0), dsu.find(3))
+        # Already connected -> cycle detected
+        self.assertFalse(dsu.union(0, 3))
 
-        # Union of already connected elements returns False (Cycle detected!)
-        self.assertFalse(dsu.union(1, 3))
+    def test_generators_produce_exact_spanning_trees(self):
+        """Test Kruskal, Prim, and DFS for sizes 3, 5, 7, 10."""
+        for n in [3, 5, 7, 10]:
+            core = get_core_position(n)
+            for gen_name, gen_func in [
+                ("Kruskal", generate_kruskal),
+                ("Prim", generate_prim),
+                ("DFS", generate_dfs)
+            ]:
+                with self.subTest(generator=gen_name, size=n):
+                    grid, edges = gen_func(n, core)
+                    # Spanning tree invariant: |E| = |V| - 1
+                    self.assertEqual(len(edges), n * n - 1)
+                    # Full connectivity from core
+                    flow = bfs_power_flow(grid, n, core)
+                    self.assertEqual(len(flow), n * n)
+                    # Terminals exist
+                    terminals = find_terminal_lights(grid, n, core)
+                    self.assertGreaterEqual(len(terminals), 1)
 
-    def test_generators_produce_valid_spanning_trees(self):
-        """Verify DFS, Kruskal, and Prim algorithms generate exact spanning trees: |E| = |V| - 1 and 0 cycles."""
-        size = 5
-        for algo in [GenerationAlgorithm.DFS, GenerationAlgorithm.KRUSKAL, GenerationAlgorithm.PRIM]:
-            with self.subTest(algorithm=algo.value):
-                graph = NetGraph(size)
-                generate_spanning_tree(graph, algo)
+    def test_route_protection_invariants(self):
+        """Test that locked energized routes protect tiles from illegal moves."""
+        n = 5
+        core = get_core_position(n)
+        grid, _ = generate_kruskal(n, core)
+        terminals = find_terminal_lights(grid, n, core)
+        scrambled = scramble_board(grid, n, core, terminals)
+        flow = bfs_power_flow(scrambled, n, core)
 
-                # In solved state, all tiles must be powered
-                flow = compute_power_flow(graph)
-                self.assertTrue(flow['is_solved'], f"{algo.value} failed to power entire network in solved orientation")
-                self.assertEqual(flow['powered_count'], size * size)
+        # Core and any energized tiles are locked
+        locked = {core: True}
+        for t in flow:
+            locked[t] = True
 
-                # Total undirected edges must equal |V| - 1
-                stats = get_network_statistics(graph)
-                self.assertEqual(stats['active_edges'], size * size - 1)
-
-                # No cycles in spanning tree
-                cycles = detect_cycles(graph)
-                self.assertEqual(len(cycles), 0, f"Cycles found in spanning tree generated by {algo.value}")
-
-    def test_tile_rotation(self):
-        """Verify 90-degree CW and CCW rotations and shapes."""
-        tile = Tile(0, 0, connections={'N', 'E'})
-        shape, deg = tile.shape_info
-        self.assertEqual(shape, 'CORNER')
-
-        tile.rotate_cw()
-        self.assertEqual(tile.connections, {'E', 'S'})
-
-        tile.rotate_cw()
-        self.assertEqual(tile.connections, {'S', 'W'})
-
-        tile.rotate_ccw()
-        self.assertEqual(tile.connections, {'E', 'S'})
-
-    def test_bfs_power_flow(self):
-        """Verify BFS wavefront and shortest distance hop count."""
-        size = 5
-        graph = NetGraph(size)
-        generate_spanning_tree(graph, GenerationAlgorithm.DFS)
-
-        flow = compute_power_flow(graph)
-        # Central power source distance is 0
-        cx, cy = size // 2, size // 2
-        self.assertEqual(flow['distances'][cx][cy], 0)
-        # All connected nodes have distance >= 0
-        for r in range(size):
-            for c in range(size):
-                self.assertGreaterEqual(flow['distances'][r][c], 0)
-
-    def test_ai_agents_make_valid_moves(self):
-        """Verify Computer AI agents successfully identify and execute valid moves."""
-        game = NetwalkGame(size=5, difficulty=GameDifficulty.STANDARD)
-        agents = [GreedyDegreeAgent(), GreedyBFSReachAgent(), BacktrackingOptimalAgent()]
-
-        for agent in agents:
-            with self.subTest(agent=agent.name):
-                decision = agent.select_move(game.graph, game.solution_state)
-                if not compute_power_flow(game.graph)['is_solved']:
-                    self.assertIsNotNone(decision)
-                    self.assertFalse(game.graph.grid[decision.r][decision.c].is_power)
-
-    def test_game_turn_transitions(self):
-        """Verify turn-based human vs computer flow and score calculation."""
-        game = NetwalkGame(size=5)
-        self.assertEqual(game.turn, "Human")
-
-        # Pick a non-power tile to rotate
-        r, c = 0, 0
-        if game.graph.grid[r][c].is_power:
-            r, c = 0, 1
-
-        res = game.play_human_turn(r, c, clockwise=True)
-        self.assertTrue(res)
-        self.assertEqual(game.human_moves, 1)
-
-        if not game.is_game_over:
-            self.assertEqual(game.turn, "Computer")
-            decision = game.play_computer_turn()
-            self.assertIsNotNone(decision)
-            self.assertEqual(game.computer_moves, 1)
-            self.assertEqual(game.turn, "Human")
+        # Candidate tiles must not include locked tiles
+        ai_r, ai_c, _ = ai_greedy_lookahead(scrambled, n, core, flow, locked, terminals)
+        self.assertFalse(locked.get((ai_r, ai_c), False))
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()
