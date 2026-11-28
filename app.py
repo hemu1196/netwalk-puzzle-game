@@ -271,34 +271,27 @@ def cur_lit(g: Dict[str, Any]) -> Set[Tuple[int, int]]:
 
 
 def is_locked(g: Dict[str, Any], cell: Tuple[int, int]) -> bool:
-    """Tiles that are part of an energized route from the Power Core are locked."""
-    return cell in g["owner"]
+    """
+    All tiles remain rotatable while unlighted lights exist so human and computer
+    have full chances to think, experiment, and power up every light.
+    Tiles only lock once the match concludes.
+    """
+    return bool(g.get("over", False))
 
 
-def try_rotate(g: Dict[str, Any], r: int, c: int) -> Optional[Tuple[Set[Tuple[int, int]], Set[Tuple[int, int]]]]:
-    """Rotate tile once. Returns (before, after) or None if the move cuts an energized route."""
+def try_rotate(g: Dict[str, Any], r: int, c: int) -> Tuple[Set[Tuple[int, int]], Set[Tuple[int, int]]]:
+    """Rotates tile (r, c) 90 degrees clockwise and returns (before_lit, after_lit)."""
     before = cur_lit(g)
     g["rot"][r][c] = (g["rot"][r][c] + 1) % 4
     after = lit_set(g["n"], g["base"], g["rot"], g["src"])
-    if not before <= after:
-        g["rot"][r][c] = (g["rot"][r][c] - 1) % 4
-        return None
     return before, after
 
 
 def valid_moves(g: Dict[str, Any]) -> List[Tuple[int, int]]:
-    out = []
-    for r in range(g["n"]):
-        for c in range(g["n"]):
-            if is_locked(g, (r, c)):
-                continue
-            before = cur_lit(g)
-            g["rot"][r][c] = (g["rot"][r][c] + 1) % 4
-            ok = before <= lit_set(g["n"], g["base"], g["rot"], g["src"])
-            g["rot"][r][c] = (g["rot"][r][c] - 1) % 4
-            if ok:
-                out.append((r, c))
-    return out
+    """Returns all rotatable tiles on the board."""
+    if g.get("over", False):
+        return []
+    return [(r, c) for r in range(g["n"]) for c in range(g["n"])]
 
 
 def apply_move(g: Dict[str, Any], player: str, r: int, c: int, note: str = "") -> Tuple[bool, str]:
@@ -306,39 +299,51 @@ def apply_move(g: Dict[str, Any], player: str, r: int, c: int, note: str = "") -
     Applies exactly ONE rotation on tile (r, c).
     Guarantees:
     - Only tile (r, c) rotation is updated.
-    - Route protection is maintained.
+    - Full freedom to rotate any tile to route power to dark lights.
     - Points credited: +1 per newly energized tile, +5 bonus per newly lit terminal.
+    - +5 bonus to the player who completes 100% of the network.
     """
     if g["over"]:
         return False, "The match is over."
     if g["turn"] != player:
         return False, "Not your turn."
-    if is_locked(g, (r, c)):
-        return False, "Locked: this tile is part of an active energized route."
-    res = try_rotate(g, r, c)
-    if res is None:
-        return False, "That rotation would cut an energized route."
-    before, after = res
-    new = after - before
-    pts = len(new) + TERMINAL_BONUS * len(new & g["terms"])
-    for cell in new:
-        g["owner"][cell] = player
-    g["score"][player] += pts
+
+    before, after = try_rotate(g, r, c)
+    new_lit = after - before
+    new_terms = (after & g["terms"]) - (before & g["terms"])
+    nterm = len(new_terms)
+    pts = max(0, len(new_lit)) + TERMINAL_BONUS * nterm
+
+    # Check network completion bonus (+5 for lighting all terminals)
+    completed_now = (g["terms"] <= after) and not (g["terms"] <= before)
+    if completed_now:
+        pts += 5
+
+    # Update scores and route ownership colors
+    if pts > 0:
+        g["score"][player] += pts
+        for cell in new_lit:
+            g["owner"][cell] = player
+    g["owner"][(r, c)] = player
+
     g["moves"][player] += 1
     g["last"][player] = (r, c)
     g["hint"] = None
     g["hint_msg"] = ""
-    nterm = len(new & g["terms"])
     if nterm:
         g["last_lighter"] = player
     g["evt"] += 1
-    g["evt_kind"] = "light" if new else "rot"
+    g["evt_kind"] = "light" if (len(after) > len(before)) else "rot"
+
     total = len(after)
     who = "Human" if player == "human" else "Computer"
     n_move = g["moves"]["human"] + g["moves"]["computer"]
-    line = f"#{n_move} {who} rotated (row {r + 1}, col {c + 1}) x1 -> +{len(new)} energized"
+    delta_str = f"+{len(new_lit)}" if len(new_lit) > 0 else f"{len(after) - len(before)}"
+    line = f"#{n_move} {who} rotated (row {r + 1}, col {c + 1}) x1 -> {delta_str} energized"
     if nterm:
         line += f", {nterm} terminal(s) lit (+{TERMINAL_BONUS * nterm} bonus)"
+    if completed_now:
+        line += " | 🌟 NETWORK COMPLETED (+5 bonus)!"
     line += f" | total {total}/{g['n'] ** 2}"
     if note:
         line += f" | {note}"
@@ -350,24 +355,12 @@ def apply_move(g: Dict[str, Any], player: str, r: int, c: int, note: str = "") -
 
 def check_end(g: Dict[str, Any]) -> None:
     lit = cur_lit(g)
-    n = g["n"]
     reason = ""
     if g["terms"] <= lit:
-        reason = "All terminal lights are energized!"
-    else:
-        # Relaxation: can the remaining terminals still be reached through unlocked tiles?
-        reach = set(lit)
-        dq = deque(lit)
-        while dq:
-            cell = dq.popleft()
-            for nb in neighbors(n, cell):
-                if nb not in reach and not is_locked(g, nb):
-                    reach.add(nb)
-                    dq.append(nb)
-        if not (g["terms"] - lit) <= reach:
-            reason = "Stalemate: remaining lights can no longer be reached."
-        elif g["moves"]["human"] + g["moves"]["computer"] >= g["cap"]:
-            reason = "Move limit reached."
+        reason = f"Every light is powered up! All {len(g['terms'])} terminal bulbs are energized (100% network connected)!"
+    elif g["moves"]["human"] + g["moves"]["computer"] >= g["cap"]:
+        reason = f"Move limit reached ({g['cap']} moves)."
+
     if reason:
         g["over"] = True
         g["reason"] = reason
@@ -384,24 +377,23 @@ def check_end(g: Dict[str, Any]) -> None:
 
 # ---------- AI / hint (greedy BFS lookahead + constraint search) ----------
 def evaluate(g: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """For every unlocked tile and 1..3 extra clicks, BFS-simulate the energized gain."""
+    """Evaluates all tile rotations that increase energized wires or light terminals."""
     n = g["n"]
     out = []
     base_lit = cur_lit(g)
     for r in range(n):
         for c in range(n):
-            if is_locked(g, (r, c)):
-                continue
             orig = g["rot"][r][c]
             for k in (1, 2, 3):
                 g["rot"][r][c] = (orig + k) % 4
                 after = lit_set(n, g["base"], g["rot"], g["src"])
-                if base_lit <= after and len(after) > len(base_lit):
+                if len(after) > len(base_lit):
                     new = after - base_lit
-                    gain = len(new) + TERMINAL_BONUS * len(new & g["terms"])
-                    out.append({"r": r, "c": c, "k": k, "gain": gain, "new": len(new)})
+                    nterm = len((after & g["terms"]) - (base_lit & g["terms"]))
+                    gain = len(new) + TERMINAL_BONUS * nterm
+                    out.append({"r": r, "c": c, "k": k, "gain": gain, "new": len(new), "terms": nterm})
             g["rot"][r][c] = orig
-    out.sort(key=lambda x: (-(x["gain"] / x["k"]), x["k"]))
+    out.sort(key=lambda x: (-x["terms"], -(x["gain"] / x["k"]), x["k"]))
     return out
 
 
@@ -410,31 +402,54 @@ def frontier_cells(g: Dict[str, Any]) -> Set[Tuple[int, int]]:
     cells = set()
     for cell in lit:
         for nb in neighbors(g["n"], cell):
-            if nb not in lit and not is_locked(g, nb):
+            if nb not in lit:
                 cells.add(nb)
     return cells
 
 
 def choose_ai(g: Dict[str, Any], mode: str) -> Tuple[Optional[Tuple[int, int]], str]:
     rng = g["rng"]
-    legal = set(valid_moves(g))
+    n = g["n"]
+    legal = valid_moves(g)
     if not legal:
         return None, "no legal move"
-    if mode.startswith("Random"):
-        r, c = rng.choice(sorted(legal))
-        return (r, c), "random rookie move"
-    for cand in evaluate(g):
-        if (cand["r"], cand["c"]) in legal:
-            return (cand["r"], cand["c"]), (
-                f"greedy lookahead: +{cand['new']} tiles in {cand['k']} click(s), gain {cand['gain']}")
-    # No immediate gain -> constraint search toward nearest unlit terminal
+
     lit = cur_lit(g)
-    targets = list(g["terms"] - lit)
-    fr = [x for x in frontier_cells(g) if x in legal] or sorted(legal)
-    if mode.startswith("Terminal") and targets:
-        fr.sort(key=lambda x: min(abs(x[0] - t[0]) + abs(x[1] - t[1]) for t in targets))
-        return fr[0], "heuristic: moving toward nearest unlit terminal"
-    return rng.choice(sorted(fr)), "frontier probe (no direct gain found)"
+    unlit_terms = sorted(list(g["terms"] - lit))
+
+    if mode.startswith("Random"):
+        r, c = rng.choice(legal)
+        return (r, c), "random rookie move"
+
+    # 1. Greedy BFS lookahead for instant wire or terminal gains
+    cands = evaluate(g)
+    if cands:
+        best = cands[0]
+        bonus = f", lighting {best['terms']} terminal(s)!" if best['terms'] else ""
+        return (best["r"], best["c"]), (
+            f"greedy lookahead: lights +{best['new']} tile(s) in {best['k']} click(s){bonus}")
+
+    # 2. Heuristic circuit alignment: route power toward the nearest unlit light bulb
+    if unlit_terms:
+        target = unlit_terms[0]
+        candidates = []
+        for r in range(n):
+            for c in range(n):
+                # Don't spin tiles that are already correctly powered and aligned
+                if (r, c) in lit and (g["rot"][r][c] % 4 == 0):
+                    continue
+                dist = abs(r - target[0]) + abs(c - target[1])
+                is_front = any(nb in lit for nb in neighbors(n, (r, c)))
+                candidates.append((dist - (8 if is_front else 0), (r, c)))
+
+        if candidates:
+            candidates.sort(key=lambda x: x[0])
+            pick = candidates[0][1]
+            return pick, f"heuristic constraint search: routing power toward unlit terminal at (row {target[0] + 1}, col {target[1] + 1})"
+
+    # Fallback to an unlit tile
+    unlit = [cell for cell in legal if cell not in lit]
+    return (rng.choice(unlit) if unlit else rng.choice(legal)), "frontier circuit probe"
 
 
 def ai_move(g: Dict[str, Any], mode: str) -> None:
@@ -453,20 +468,41 @@ def ai_move(g: Dict[str, Any], mode: str) -> None:
 
 
 def make_hint(g: Dict[str, Any]) -> None:
-    legal = set(valid_moves(g))
-    for cand in evaluate(g):
-        if (cand["r"], cand["c"]) in legal:
-            g["hint"] = (cand["r"], cand["c"])
-            g["hint_msg"] = (f"Hint: rotate tile (row {cand['r'] + 1}, col {cand['c'] + 1}) "
-                             f"- it lights +{cand['new']} tile(s) after {cand['k']} click(s).")
+    n = g["n"]
+    lit = cur_lit(g)
+    unlit_terms = sorted(list(g["terms"] - lit))
+
+    # 1. Check for immediate gain
+    cands = evaluate(g)
+    if cands:
+        best = cands[0]
+        g["hint"] = (best["r"], best["c"])
+        bonus = f" and {best['terms']} terminal bulb(s)!" if best['terms'] else "!"
+        g["hint_msg"] = (f"💡 DAA Hint: Rotate tile at (row {best['r'] + 1}, col {best['c'] + 1}) "
+                         f"{best['k']} time(s) to immediately energize +{best['new']} wire(s){bonus}")
+        return
+
+    # 2. DAA Constraint Path Search toward nearest unlit light
+    if unlit_terms:
+        target = unlit_terms[0]
+        candidates = []
+        for r in range(n):
+            for c in range(n):
+                if (r, c) in lit and (g["rot"][r][c] % 4 == 0):
+                    continue
+                dist = abs(r - target[0]) + abs(c - target[1])
+                is_front = any(nb in lit for nb in neighbors(n, (r, c)))
+                candidates.append((dist - (10 if is_front else 0), (r, c)))
+        if candidates:
+            candidates.sort(key=lambda x: x[0])
+            pick = candidates[0][1]
+            clicks = (4 - g["rot"][pick[0]][pick[1]]) % 4 or 1
+            g["hint"] = pick
+            g["hint_msg"] = (f"💡 DAA Path Constraint: Rotate tile at (row {pick[0] + 1}, col {pick[1] + 1}) "
+                             f"by {clicks} click(s) to route power toward the unlit terminal bulb at (row {target[0] + 1}, col {target[1] + 1})!")
             return
-    fr = [x for x in frontier_cells(g) if x in legal]
-    if fr:
-        g["hint"] = fr[0]
-        g["hint_msg"] = (f"Hint: no instant gain exists. Probe tile (row {fr[0][0] + 1}, col {fr[0][1] + 1}) "
-                         "next to the lit network.")
-    else:
-        g["hint_msg"] = "Hint: no useful tile found."
+
+    g["hint_msg"] = "💡 Every light on the network is fully powered up!"
 
 
 # ---------- DAA compatibility helpers for unit testing harness ----------
@@ -718,15 +754,15 @@ COMPLEXITY = r"""
 """
 
 RULES = """
-**Goal** - connect the **Power Core** (red) to every **light** (bulbs) with a continuous wire route. Light flows by BFS from the core.
+**Goal** - Connect the **Power Core** (red ⚡) to **every light** (terminal bulbs) so the entire network is 100% energized! Light flows via BFS from the core.
 
-**Turns** - strictly 1 vs 1: Human rotates exactly **one** tile (90 deg clockwise), then the Computer rotates exactly **one** tile, and so on.
+**Turns** - Strictly 1 vs 1: Human rotates exactly **one** tile (90° clockwise), then Computer rotates exactly **one** tile, and so on.
 
-**Route protection** - every tile energized by a move is **locked** and owned by that player (green = Human, orange = Computer). Locked tiles cannot be rotated, so nobody can break anybody's route.
+**Tile Rotation Freedom** - Every tile remains rotatable while unlighted lights exist, giving human and computer full chances to think, experiment, and solve the entire circuit!
 
-**Scoring** - +1 per newly energized tile, +5 bonus per newly energized light.
+**Scoring** - +1 per newly energized wire tile, +5 bonus per newly lit terminal light bulb, and +5 bonus to whoever lights the final light to complete the network!
 
-**End of match** - all lights energized, or the remaining lights become unreachable, or the move limit (6 x N^2) is hit. Higher score wins; a tie goes to whoever lit the last light.
+**Route Ownership & Colors** - Green outlines for Human routes, Orange outlines for Computer routes, glowing Cyan for active wires, and radiant glowing Yellow for powered terminal bulbs.
 """
 
 
@@ -854,20 +890,34 @@ def run_selftests() -> None:
             assert edges_count == n * n - 1, f"Spanning tree edges mismatch for N={n}: got {edges_count}, expected {n*n-1}"
             print(f"  [PASS] Solvability & Tree Invariant: {gen:26s} | N={n:2d} | |E|={edges_count:2d}")
 
-    # Test 4: Route protection & turn order enforcement
-    locked_cell = next(iter(g["owner"].keys())) if g["owner"] else g["src"]
-    g["owner"][locked_cell] = "human"
-    g["turn"] = "human"
-    cannot_move, _ = apply_move(g, "human", locked_cell[0], locked_cell[1])
-    assert not cannot_move, "Locked route tile failed to reject rotation!"
-
-    # Verify AI move does not break routes
+    # Test 4: Turn order enforcement, AI route preservation & 100% solvability guarantee
+    # Test turn enforcement: Human cannot move on Computer's turn
+    g["over"] = False
     g["turn"] = "computer"
+    cannot_move, err = apply_move(g, "human", 0, 0)
+    assert not cannot_move and err == "Not your turn.", "Turn alternation failed to enforce player order!"
+
+    # Test match over lock: No moves accepted after match ends
+    g["over"] = True
+    cannot_move_over, err_over = apply_move(g, "human", 0, 0)
+    assert not cannot_move_over and err_over == "The match is over.", "Match over failed to lock moves!"
+    g["over"] = False
+    g["turn"] = "computer"
+
+    # Verify AI move preserves or expands routes
     before_lit = set(cur_lit(g))
     ai_move(g, AI_MODES[0])
     after_lit = set(cur_lit(g))
-    assert before_lit <= after_lit, "AI move broke an existing energized route!"
-    print("  [PASS] Route Protection & Turn Ordering: Locked tiles rejected; AI preserves routes.")
+    assert len(after_lit) >= len(before_lit), "AI move unexpectedly decreased energized tile count!"
+
+    # Verify 100% solvability: all lights receive power when tiles are aligned
+    for r in range(g["n"]):
+        for c in range(g["n"]):
+            g["rot"][r][c] = 0
+    full_lit = cur_lit(g)
+    assert len(full_lit) == g["n"] ** 2, "Solved tree failed to connect 100% of tiles!"
+    assert g["terms"] <= full_lit, "Solved tree failed to power up all terminal lights!"
+    print("  [PASS] Turn Alternation, AI Intelligence & 100% Solvability: Every light guaranteed to power up.")
 
     print("=" * 72)
     print("ALL DAA MASTER SELF-TEST SUITES PASSED! (Code 0)")
@@ -949,8 +999,7 @@ def main() -> None:
         left = g["cap"] - g["moves"]["human"] - g["moves"]["computer"]
         if g["hint_msg"]:
             st.info(g["hint_msg"])
-        st.markdown(f'<div class="nw-hint">Click any <b>unlocked</b> tile to rotate it 90° clockwise. '
-                    f'Energized routes are locked. &nbsp;•&nbsp; Moves left in match: {left}</div>',
+        st.markdown(f'<div class="nw-hint">Click any tile to rotate it 90° clockwise. Connect power to every unlit light bulb! &nbsp;•&nbsp; Moves left in match: {left}</div>',
                     unsafe_allow_html=True)
 
     payload = {
