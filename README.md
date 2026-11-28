@@ -1,4 +1,4 @@
-# 🧩 NETWALK – Human vs Computer Puzzle Game (DAA Edition)
+# 🧩 NETWALK – Human vs Computer Puzzle Game (DSA & DAA Edition)
 
 [![Python](https://img.shields.io/badge/Python-3.9%2B-blue.svg?logo=python&logoColor=white)](https://python.org)
 [![Streamlit](https://img.shields.io/badge/Streamlit-1.30%2B-FF4B4B.svg?logo=streamlit&logoColor=white)](https://streamlit.io)
