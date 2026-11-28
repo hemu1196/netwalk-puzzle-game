@@ -34,6 +34,38 @@ ROTATE_CCW = {
     'E': 'N'
 }
 
+# Unicode Box-Drawing Pipe Glyphs for Crisp Authentic Board Visuals
+PIPE_GLYPHS = {
+    frozenset(): '·',
+    # Degree 1 (Terminals)
+    frozenset({'N'}): '╹',
+    frozenset({'E'}): '╺',
+    frozenset({'S'}): '╻',
+    frozenset({'W'}): '╸',
+    # Degree 2 (Straight)
+    frozenset({'N', 'S'}): '┃',
+    frozenset({'E', 'W'}): '━',
+    # Degree 2 (Corners)
+    frozenset({'N', 'E'}): '┗',
+    frozenset({'E', 'S'}): '┏',
+    frozenset({'S', 'W'}): '┓',
+    frozenset({'W', 'N'}): '┛',
+    # Degree 3 (T-Junctions)
+    frozenset({'N', 'E', 'S'}): '┣',
+    frozenset({'E', 'S', 'W'}): '┳',
+    frozenset({'S', 'W', 'N'}): '┫',
+    frozenset({'W', 'N', 'E'}): '┻',
+    # Degree 4 (Cross-Junction)
+    frozenset({'N', 'E', 'S', 'W'}): '╋'
+}
+
+
+def get_pipe_glyph(connections: set, is_power: bool = False) -> str:
+    """Returns the visual box-drawing glyph for a tile's connection set."""
+    if is_power:
+        return '⚡'
+    return PIPE_GLYPHS.get(frozenset(connections), '·')
+
 # Pipe classifications based on active connections
 def classify_tile_shape(connections):
     """
