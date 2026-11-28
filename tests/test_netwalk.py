@@ -2,7 +2,7 @@
 Unit Test Suite for Netwalk: Human vs Computer Game Edition (DAA)
 Tests:
 - DSU (Path Compression & Union by Rank)
-- Spanning Tree Generators (Kruskal, Prim, DFS) for N=3, 5, 7, 10
+- Spanning Tree Generators (Kruskal, Prim, DFS) for N=3, 5, 7, 11
 - BFS Power Flow & Terminal light detection
 - Route Protection invariants
 - AI Turn and Lookahead
@@ -37,8 +37,8 @@ class TestNetwalkDAA(unittest.TestCase):
         self.assertFalse(dsu.union(0, 3))
 
     def test_generators_produce_exact_spanning_trees(self):
-        """Test Kruskal, Prim, and DFS for sizes 3, 5, 7, 10."""
-        for n in [3, 5, 7, 10]:
+        """Test Kruskal, Prim, and DFS for sizes 3, 5, 7, 11."""
+        for n in [3, 5, 7, 11]:
             core = get_core_position(n)
             for gen_name, gen_func in [
                 ("Kruskal", generate_kruskal),

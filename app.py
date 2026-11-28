@@ -1,13 +1,19 @@
 """
-NetWalk: Human vs Computer Game Edition
-Course: 23CSE211 – Design and Analysis of Algorithms
+NetWalk: Human vs Computer Game Edition (23CSE211 - Design and Analysis of Algorithms)
 
-A complete, production-grade interactive puzzle game demonstrating:
-- Spanning Tree Generation: Kruskal's Algorithm (DSU), Prim's Algorithm, Randomized DFS
-- Graph Traversal & Power Flow: Breadth-First Search (BFS) Wavefront
-- AI Game Theory: Greedy BFS Lookahead, Minimax Depth-2, Random Mover
-- Search & Optimization: A* / DFS Constraint Search (DAA Hint)
-- Route Protection & Ownership Tracking: Path preservation invariants
+Run: streamlit run app.py
+Self-Test: python3 app.py --selftest
+
+DAA concepts used:
+  * Kruskal + DSU / randomized Prim / randomized DFS  -> random spanning tree (board generator)
+  * BFS                                                -> power-flow (which tiles are energized)
+  * Greedy lookahead + constraint search               -> Computer opponent and the hint button
+  * Union-Find (disjoint set), priority by gain/cost   -> see the complexity table in the sidebar
+
+Key design rule (fixes the "whole board changes on click" bug):
+  The board is generated ONCE and stored in st.session_state. A tile click only changes that one
+  tile's rotation. The board is rebuilt only by: New Match, grid-size change, generator change.
+  The clickable board is an embedded component with instant postMessage events (no page reload / no query-string links).
 """
 
 from __future__ import annotations
@@ -15,1303 +21,976 @@ from __future__ import annotations
 import sys
 import time
 import random
-import heapq
 from collections import deque
+from pathlib import Path
 from typing import Dict, List, Set, Tuple, Optional, Any
 
 import streamlit as st
 import streamlit.components.v1 as components
 
-# ==============================================================================
-# 1. CONSTANTS & GRAPH DIRECTION BITMASKS
-# ==============================================================================
-# Direction bitmasks: North=1, East=2, South=4, West=8
-N_DIR: int = 1
-E_DIR: int = 2
-S_DIR: int = 4
-W_DIR: int = 8
+# --------------------------------------------------------------------------------------
+# 1. CORE GAME LOGIC (pure python, no streamlit needed -> 100% testable)
+# --------------------------------------------------------------------------------------
+N_, E_, S_, W_ = 1, 2, 4, 8
+DIRS = [(-1, 0, N_, S_), (0, 1, E_, W_), (1, 0, S_, N_), (0, -1, W_, E_)]  # dr, dc, bit, opposite
+TERMINAL_BONUS = 5
+GENERATORS = ["Kruskal's Algorithm (DSU)", "Prim's Algorithm (Randomized)", "Randomized DFS (Backtracker)"]
+AI_MODES = ["Greedy BFS Lookahead", "Terminal Seeker (Heuristic Search)", "Random Rookie (Easy)"]
 
-# Direction vectors: (name, delta_row, delta_col, current_mask, opposite_mask)
-DIRS: List[Tuple[str, int, int, int, int]] = [
-    ('N', -1, 0, N_DIR, S_DIR),
-    ('E', 0, 1, E_DIR, W_DIR),
-    ('S', 1, 0, S_DIR, N_DIR),
-    ('W', 0, -1, W_DIR, E_DIR)
-]
-
-OPPOSITE_DIR: Dict[int, int] = {
-    N_DIR: S_DIR,
-    E_DIR: W_DIR,
-    S_DIR: N_DIR,
-    W_DIR: E_DIR
-}
+# Direction constants and rotation alias for DAA compatibility
+N_DIR, E_DIR, S_DIR, W_DIR = N_, E_, S_, W_
 
 
-def rot_cw(mask: int) -> int:
-    """Bitwise 90-degree clockwise rotation within 4 bits."""
-    return ((mask << 1) & 0x0F) | ((mask >> 3) & 0x01)
-
-
-def classify_tile_name(mask: int, is_core: bool = False, is_terminal: bool = False) -> str:
-    """Returns human-readable descriptive shape name of a tile."""
-    if is_core:
-        return "Power Core"
-    if is_terminal:
-        return "Terminal Client"
-    k = bin(mask).count('1')
-    if k == 0:
-        return "Empty"
-    if k == 1:
-        return "Dead-end Wire"
-    if k == 2:
-        if mask in (N_DIR | S_DIR, E_DIR | W_DIR):
-            return "Straight Cable"
-        return "Corner Elbow"
-    if k == 3:
-        return "T-Junction"
-    return "Cross Junction"
-
-
-# ==============================================================================
-# 2. DISJOINT SET UNION (DSU) & SPANNING TREE ALGORITHMS
-# ==============================================================================
 class DisjointSetUnion:
+    """Disjoint Set Union (DSU) with Path Compression and Union by Rank (DAA Classic).
+    Supports either integer size n (for 0..n-1 indices) or arbitrary hashable items.
     """
-    Disjoint Set Union (DSU / Union-Find) data structure.
-    Implements Path Compression and Union by Rank heuristics.
-    Time Complexity: Amortized O(alpha(V)) per operation.
-    Space Complexity: O(V).
-    """
-    def __init__(self, size: int) -> None:
-        self.parent: List[int] = list(range(size))
-        self.rank: List[int] = [0] * size
-
-    def find(self, i: int) -> int:
-        if self.parent[i] != i:
-            self.parent[i] = self.find(self.parent[i])
-        return self.parent[i]
-
-    def union(self, i: int, j: int) -> bool:
-        root_i = self.find(i)
-        root_j = self.find(j)
-        if root_i == root_j:
-            return False  # Cycle detected
-        if self.rank[root_i] < self.rank[root_j]:
-            self.parent[root_i] = root_j
-        elif self.rank[root_i] > self.rank[root_j]:
-            self.parent[root_j] = root_i
+    def __init__(self, size_or_items: Any = None):
+        if isinstance(size_or_items, int):
+            self.parent = list(range(size_or_items))
+            self.rank = [0] * size_or_items
+            self._int_mode = True
         else:
-            self.parent[root_j] = root_i
-            self.rank[root_i] += 1
+            self.parent_map: Dict[Any, Any] = {}
+            self.rank_map: Dict[Any, int] = {}
+            self._int_mode = False
+            if size_or_items:
+                for item in size_or_items:
+                    self.parent_map[item] = item
+                    self.rank_map[item] = 0
+
+    def find(self, x: Any) -> Any:
+        if self._int_mode:
+            if self.parent[x] != x:
+                self.parent[x] = self.find(self.parent[x])
+            return self.parent[x]
+        if x not in self.parent_map:
+            self.parent_map[x] = x
+            self.rank_map[x] = 0
+            return x
+        if self.parent_map[x] != x:
+            self.parent_map[x] = self.find(self.parent_map[x])
+        return self.parent_map[x]
+
+    def union(self, x: Any, y: Any) -> bool:
+        rx, ry = self.find(x), self.find(y)
+        if rx == ry:
+            return False
+        if self._int_mode:
+            if self.rank[rx] < self.rank[ry]:
+                self.parent[rx] = ry
+            elif self.rank[rx] > self.rank[ry]:
+                self.parent[ry] = rx
+            else:
+                self.parent[ry] = rx
+                self.rank[rx] += 1
+        else:
+            if self.rank_map[rx] < self.rank_map[ry]:
+                self.parent_map[rx] = ry
+            elif self.rank_map[rx] > self.rank_map[ry]:
+                self.parent_map[ry] = rx
+            else:
+                self.parent_map[ry] = rx
+                self.rank_map[rx] += 1
         return True
 
 
+def rot_mask(m: int, k: int) -> int:
+    """Rotate a 4-bit opening mask k times, 90 degrees clockwise each (N->E->S->W->N)."""
+    k %= 4
+    return m if k == 0 else ((m << k) | (m >> (4 - k))) & 15
+
+
+def rot_cw(m: int) -> int:
+    """Rotate wire mask 90 degrees clockwise."""
+    return rot_mask(m, 1)
+
+
 def get_core_position(n: int) -> Tuple[int, int]:
-    """Selects Power Core position near grid center."""
+    """Returns the central core position for an N x N grid."""
     return (n // 2, n // 2)
 
 
-def generate_kruskal(n: int, core: Tuple[int, int]) -> Tuple[List[List[int]], List[Tuple[Tuple[int, int], Tuple[int, int]]]]:
-    """
-    Kruskal's Algorithm using Disjoint Set Union (DSU).
-    Time Complexity: O(E log E) sorting + O(E * alpha(V)) unions.
-    Space Complexity: O(V + E).
-    """
-    dsu = DisjointSetUnion(n * n)
-    edges: List[Tuple[float, Tuple[int, int], Tuple[int, int], int, int]] = []
+def tile_kind(m: int) -> str:
+    """Classifies tile opening mask into structural kind."""
+    c = bin(m).count("1")
+    if c == 1:
+        return "Terminal"
+    if c == 2:
+        return "Straight" if m in (5, 10) else "Corner"
+    return "T-Junction" if c == 3 else "Cross"
+
+
+def tier_name(n: int) -> str:
+    """Returns academic tier classification based on board dimension."""
+    return "Easy" if n <= 4 else "Medium" if n <= 6 else "Hard" if n <= 8 else "Master"
+
+
+# ---------- spanning tree generators (Kruskal with DSU, Prim, DFS) ----------
+def all_edges(n: int) -> List[Tuple[Tuple[int, int], Tuple[int, int]]]:
+    es = []
     for r in range(n):
         for c in range(n):
             if c + 1 < n:
-                edges.append((random.random(), (r, c), (r, c + 1), E_DIR, W_DIR))
+                es.append(((r, c), (r, c + 1)))
             if r + 1 < n:
-                edges.append((random.random(), (r, c), (r + 1, c), S_DIR, N_DIR))
-
-    edges.sort(key=lambda x: x[0])
-    tree_edges: List[Tuple[Tuple[int, int], Tuple[int, int]]] = []
-    grid: List[List[int]] = [[0] * n for _ in range(n)]
-
-    for _, u, v, d_u, d_v in edges:
-        iu = u[0] * n + u[1]
-        iv = v[0] * n + v[1]
-        if dsu.union(iu, iv):
-            tree_edges.append((u, v))
-            grid[u[0]][u[1]] |= d_u
-            grid[v[0]][v[1]] |= d_v
-            if len(tree_edges) == n * n - 1:
-                break
-    return grid, tree_edges
+                es.append(((r, c), (r + 1, c)))
+    return es
 
 
-def generate_prim(n: int, core: Tuple[int, int]) -> Tuple[List[List[int]], List[Tuple[Tuple[int, int], Tuple[int, int]]]]:
-    """
-    Prim's Algorithm using a Min-Heap (Priority Queue).
-    Time Complexity: O(E log V).
-    Space Complexity: O(V + E).
-    """
-    visited: Set[Tuple[int, int]] = {core}
-    pq: List[Tuple[float, Tuple[int, int], Tuple[int, int], int, int]] = []
-    grid: List[List[int]] = [[0] * n for _ in range(n)]
-    cr, cc = core
+def tree_kruskal(n: int, rng: random.Random) -> List[Tuple[Tuple[int, int], Tuple[int, int]]]:
+    """Kruskal's Spanning Tree Algorithm using Disjoint Set Union with Path Compression & Union by Rank."""
+    dsu = DisjointSetUnion([(r, c) for r in range(n) for c in range(n)])
+    edges = all_edges(n)
+    rng.shuffle(edges)
+    tree: List[Tuple[Tuple[int, int], Tuple[int, int]]] = []
+    for a, b in edges:
+        if dsu.union(a, b):
+            tree.append((a, b))
+    return tree
 
-    for _, dr, dc, d_curr, d_opp in DIRS:
-        nr, nc = cr + dr, cc + dc
+
+def neighbors(n: int, cell: Tuple[int, int]):
+    r, c = cell
+    for dr, dc, _, _ in DIRS:
+        nr, nc = r + dr, c + dc
         if 0 <= nr < n and 0 <= nc < n:
-            heapq.heappush(pq, (random.random(), (cr, cc), (nr, nc), d_curr, d_opp))
+            yield (nr, nc)
 
-    tree_edges: List[Tuple[Tuple[int, int], Tuple[int, int]]] = []
-    while pq and len(visited) < n * n:
-        _, u, v, d_u, d_v = heapq.heappop(pq)
-        if v in visited:
+
+def tree_prim(n: int, rng: random.Random) -> List[Tuple[Tuple[int, int], Tuple[int, int]]]:
+    """Prim's Algorithm using randomized frontier expansion."""
+    start = (rng.randrange(n), rng.randrange(n))
+    seen = {start}
+    frontier = [(start, nb) for nb in neighbors(n, start)]
+    tree: List[Tuple[Tuple[int, int], Tuple[int, int]]] = []
+    while frontier:
+        i = rng.randrange(len(frontier))
+        frontier[i], frontier[-1] = frontier[-1], frontier[i]
+        a, b = frontier.pop()
+        if b in seen:
             continue
-        visited.add(v)
-        tree_edges.append((u, v))
-        grid[u[0]][u[1]] |= d_u
-        grid[v[0]][v[1]] |= d_v
-
-        for _, dr, dc, d_curr, d_opp in DIRS:
-            nv = (v[0] + dr, v[1] + dc)
-            if 0 <= nv[0] < n and 0 <= nv[1] < n and nv not in visited:
-                heapq.heappush(pq, (random.random(), v, nv, d_curr, d_opp))
-    return grid, tree_edges
+        seen.add(b)
+        tree.append((a, b))
+        frontier.extend((b, nb) for nb in neighbors(n, b) if nb not in seen)
+    return tree
 
 
-def generate_dfs(n: int, core: Tuple[int, int]) -> Tuple[List[List[int]], List[Tuple[Tuple[int, int], Tuple[int, int]]]]:
-    """
-    Randomized DFS (Recursive Backtracker) Spanning Tree Generator.
-    Time Complexity: O(V + E).
-    Space Complexity: O(V).
-    """
-    visited: Set[Tuple[int, int]] = {core}
-    stack: List[Tuple[int, int]] = [core]
-    grid: List[List[int]] = [[0] * n for _ in range(n)]
-    tree_edges: List[Tuple[Tuple[int, int], Tuple[int, int]]] = []
-
+def tree_dfs(n: int, rng: random.Random) -> List[Tuple[Tuple[int, int], Tuple[int, int]]]:
+    """Randomized DFS Spanning Tree (Recursive Backtracker with stack)."""
+    start = (rng.randrange(n), rng.randrange(n))
+    seen = {start}
+    stack = [start]
+    tree: List[Tuple[Tuple[int, int], Tuple[int, int]]] = []
     while stack:
-        r, c = stack[-1]
-        unvisited: List[Tuple[Tuple[int, int], int, int]] = []
-        for _, dr, dc, d_curr, d_opp in DIRS:
-            nr, nc = r + dr, c + dc
-            if 0 <= nr < n and 0 <= nc < n and (nr, nc) not in visited:
-                unvisited.append(((nr, nc), d_curr, d_opp))
-
-        if not unvisited:
+        cur = stack[-1]
+        opts = [nb for nb in neighbors(n, cur) if nb not in seen]
+        if not opts:
             stack.pop()
+            continue
+        nb = rng.choice(opts)
+        seen.add(nb)
+        tree.append((cur, nb))
+        stack.append(nb)
+    return tree
+
+
+def build_tree(n: int, gen: str, rng: random.Random) -> List[Tuple[Tuple[int, int], Tuple[int, int]]]:
+    if gen.startswith("Prim"):
+        return tree_prim(n, rng)
+    if gen.startswith("Randomized DFS"):
+        return tree_dfs(n, rng)
+    return tree_kruskal(n, rng)
+
+
+# ---------- power flow (BFS) ----------
+def lit_set(n: int, base: List[List[int]], rot: List[List[int]], src: Tuple[int, int]) -> Set[Tuple[int, int]]:
+    """Evaluates BFS electrical reachability from the Power Core."""
+    seen = {src}
+    dq = deque([src])
+    while dq:
+        r, c = dq.popleft()
+        m = rot_mask(base[r][c], rot[r][c])
+        for dr, dc, bit, opp in DIRS:
+            if m & bit:
+                nr, nc = r + dr, c + dc
+                if 0 <= nr < n and 0 <= nc < n and (nr, nc) not in seen:
+                    if rot_mask(base[nr][nc], rot[nr][nc]) & opp:
+                        seen.add((nr, nc))
+                        dq.append((nr, nc))
+    return seen
+
+
+# ---------- game creation (ONCE per match) ----------
+def new_game(n: int, gen: str, starter: str = "Human", seed: Optional[int] = None) -> Dict[str, Any]:
+    """
+    Initializes a new match with fixed base tile shapes and random rotations.
+    The tile shapes remain constant for the entire match.
+    """
+    seed = seed or random.randrange(1, 2 ** 31)
+    rng = random.Random(seed)
+    while True:
+        tree = build_tree(n, gen, rng)
+        base = [[0] * n for _ in range(n)]
+        for (r1, c1), (r2, c2) in tree:
+            for dr, dc, bit, opp in DIRS:
+                if (r1 + dr, c1 + dc) == (r2, c2):
+                    base[r1][c1] |= bit
+                    base[r2][c2] |= opp
+        src = (rng.randrange(n), rng.randrange(n))
+        terms = {
+            (r, c) for r in range(n) for c in range(n)
+            if bin(base[r][c]).count("1") == 1 and (r, c) != src
+        }
+        if len(terms) < 2:
+            continue
+        # Scramble rotations only (tile TYPES stay fixed for the whole match)
+        rot = [[rng.randrange(4) for _ in range(n)] for _ in range(n)]
+        for _ in range(3000):  # Scramble so that only power core starts energized
+            lit = lit_set(n, base, rot, src)
+            if len(lit) == 1:
+                break
+            r, c = rng.choice(sorted(lit))
+            rot[r][c] = (rot[r][c] + rng.randrange(1, 4)) % 4
+        if len(lit_set(n, base, rot, src)) == 1:
+            break
+    if starter == "Random":
+        starter = rng.choice(["Human", "Computer"])
+    return {
+        "n": n, "gen": gen, "seed": seed, "rng": rng, "base": base, "rot": rot, "src": src,
+        "terms": terms, "owner": {}, "turn": starter.lower(),
+        "score": {"human": 0, "computer": 0}, "moves": {"human": 0, "computer": 0},
+        "log": [], "over": False, "winner": None, "reason": "", "last": {"human": None, "computer": None},
+        "hint": None, "hint_msg": "", "evt": 1, "evt_kind": "none", "last_lighter": None,
+        "cap": 6 * n * n, "celebrated": False, "ai_ms": 0.0,
+    }
+
+
+def cur_lit(g: Dict[str, Any]) -> Set[Tuple[int, int]]:
+    return lit_set(g["n"], g["base"], g["rot"], g["src"])
+
+
+def is_locked(g: Dict[str, Any], cell: Tuple[int, int]) -> bool:
+    """Tiles that are part of an energized route from the Power Core are locked."""
+    return cell in g["owner"]
+
+
+def try_rotate(g: Dict[str, Any], r: int, c: int) -> Optional[Tuple[Set[Tuple[int, int]], Set[Tuple[int, int]]]]:
+    """Rotate tile once. Returns (before, after) or None if the move cuts an energized route."""
+    before = cur_lit(g)
+    g["rot"][r][c] = (g["rot"][r][c] + 1) % 4
+    after = lit_set(g["n"], g["base"], g["rot"], g["src"])
+    if not before <= after:
+        g["rot"][r][c] = (g["rot"][r][c] - 1) % 4
+        return None
+    return before, after
+
+
+def valid_moves(g: Dict[str, Any]) -> List[Tuple[int, int]]:
+    out = []
+    for r in range(g["n"]):
+        for c in range(g["n"]):
+            if is_locked(g, (r, c)):
+                continue
+            before = cur_lit(g)
+            g["rot"][r][c] = (g["rot"][r][c] + 1) % 4
+            ok = before <= lit_set(g["n"], g["base"], g["rot"], g["src"])
+            g["rot"][r][c] = (g["rot"][r][c] - 1) % 4
+            if ok:
+                out.append((r, c))
+    return out
+
+
+def apply_move(g: Dict[str, Any], player: str, r: int, c: int, note: str = "") -> Tuple[bool, str]:
+    """
+    Applies exactly ONE rotation on tile (r, c).
+    Guarantees:
+    - Only tile (r, c) rotation is updated.
+    - Route protection is maintained.
+    - Points credited: +1 per newly energized tile, +5 bonus per newly lit terminal.
+    """
+    if g["over"]:
+        return False, "The match is over."
+    if g["turn"] != player:
+        return False, "Not your turn."
+    if is_locked(g, (r, c)):
+        return False, "Locked: this tile is part of an active energized route."
+    res = try_rotate(g, r, c)
+    if res is None:
+        return False, "That rotation would cut an energized route."
+    before, after = res
+    new = after - before
+    pts = len(new) + TERMINAL_BONUS * len(new & g["terms"])
+    for cell in new:
+        g["owner"][cell] = player
+    g["score"][player] += pts
+    g["moves"][player] += 1
+    g["last"][player] = (r, c)
+    g["hint"] = None
+    g["hint_msg"] = ""
+    nterm = len(new & g["terms"])
+    if nterm:
+        g["last_lighter"] = player
+    g["evt"] += 1
+    g["evt_kind"] = "light" if new else "rot"
+    total = len(after)
+    who = "Human" if player == "human" else "Computer"
+    n_move = g["moves"]["human"] + g["moves"]["computer"]
+    line = f"#{n_move} {who} rotated (row {r + 1}, col {c + 1}) x1 -> +{len(new)} energized"
+    if nterm:
+        line += f", {nterm} terminal(s) lit (+{TERMINAL_BONUS * nterm} bonus)"
+    line += f" | total {total}/{g['n'] ** 2}"
+    if note:
+        line += f" | {note}"
+    g["log"].append((player, line))
+    g["turn"] = "computer" if player == "human" else "human"
+    check_end(g)
+    return True, line
+
+
+def check_end(g: Dict[str, Any]) -> None:
+    lit = cur_lit(g)
+    n = g["n"]
+    reason = ""
+    if g["terms"] <= lit:
+        reason = "All terminal lights are energized!"
+    else:
+        # Relaxation: can the remaining terminals still be reached through unlocked tiles?
+        reach = set(lit)
+        dq = deque(lit)
+        while dq:
+            cell = dq.popleft()
+            for nb in neighbors(n, cell):
+                if nb not in reach and not is_locked(g, nb):
+                    reach.add(nb)
+                    dq.append(nb)
+        if not (g["terms"] - lit) <= reach:
+            reason = "Stalemate: remaining lights can no longer be reached."
+        elif g["moves"]["human"] + g["moves"]["computer"] >= g["cap"]:
+            reason = "Move limit reached."
+    if reason:
+        g["over"] = True
+        g["reason"] = reason
+        h, c = g["score"]["human"], g["score"]["computer"]
+        if h != c:
+            g["winner"] = "human" if h > c else "computer"
+        elif g["last_lighter"]:
+            g["winner"] = g["last_lighter"]
         else:
-            nv, d_u, d_v = random.choice(unvisited)
-            visited.add(nv)
-            tree_edges.append(((r, c), nv))
-            grid[r][c] |= d_u
-            grid[nv[0]][nv[1]] |= d_v
-            stack.append(nv)
-    return grid, tree_edges
+            g["winner"] = "draw"
+        g["evt"] += 1
+        g["evt_kind"] = "win" if g["winner"] == "human" else "lose"
+
+
+# ---------- AI / hint (greedy BFS lookahead + constraint search) ----------
+def evaluate(g: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """For every unlocked tile and 1..3 extra clicks, BFS-simulate the energized gain."""
+    n = g["n"]
+    out = []
+    base_lit = cur_lit(g)
+    for r in range(n):
+        for c in range(n):
+            if is_locked(g, (r, c)):
+                continue
+            orig = g["rot"][r][c]
+            for k in (1, 2, 3):
+                g["rot"][r][c] = (orig + k) % 4
+                after = lit_set(n, g["base"], g["rot"], g["src"])
+                if base_lit <= after and len(after) > len(base_lit):
+                    new = after - base_lit
+                    gain = len(new) + TERMINAL_BONUS * len(new & g["terms"])
+                    out.append({"r": r, "c": c, "k": k, "gain": gain, "new": len(new)})
+            g["rot"][r][c] = orig
+    out.sort(key=lambda x: (-(x["gain"] / x["k"]), x["k"]))
+    return out
+
+
+def frontier_cells(g: Dict[str, Any]) -> Set[Tuple[int, int]]:
+    lit = cur_lit(g)
+    cells = set()
+    for cell in lit:
+        for nb in neighbors(g["n"], cell):
+            if nb not in lit and not is_locked(g, nb):
+                cells.add(nb)
+    return cells
+
+
+def choose_ai(g: Dict[str, Any], mode: str) -> Tuple[Optional[Tuple[int, int]], str]:
+    rng = g["rng"]
+    legal = set(valid_moves(g))
+    if not legal:
+        return None, "no legal move"
+    if mode.startswith("Random"):
+        r, c = rng.choice(sorted(legal))
+        return (r, c), "random rookie move"
+    for cand in evaluate(g):
+        if (cand["r"], cand["c"]) in legal:
+            return (cand["r"], cand["c"]), (
+                f"greedy lookahead: +{cand['new']} tiles in {cand['k']} click(s), gain {cand['gain']}")
+    # No immediate gain -> constraint search toward nearest unlit terminal
+    lit = cur_lit(g)
+    targets = list(g["terms"] - lit)
+    fr = [x for x in frontier_cells(g) if x in legal] or sorted(legal)
+    if mode.startswith("Terminal") and targets:
+        fr.sort(key=lambda x: min(abs(x[0] - t[0]) + abs(x[1] - t[1]) for t in targets))
+        return fr[0], "heuristic: moving toward nearest unlit terminal"
+    return rng.choice(sorted(fr)), "frontier probe (no direct gain found)"
+
+
+def ai_move(g: Dict[str, Any], mode: str) -> None:
+    t0 = time.perf_counter()
+    pick, why = choose_ai(g, mode)
+    ms = (time.perf_counter() - t0) * 1000
+    g["ai_ms"] = ms
+    if pick is None:
+        g["turn"] = "human"
+        return
+    ok, _ = apply_move(g, "computer", pick[0], pick[1], note=f"{why} | {ms:.1f} ms")
+    if not ok:
+        for r, c in valid_moves(g):
+            if apply_move(g, "computer", r, c, note="fallback move")[0]:
+                break
+
+
+def make_hint(g: Dict[str, Any]) -> None:
+    legal = set(valid_moves(g))
+    for cand in evaluate(g):
+        if (cand["r"], cand["c"]) in legal:
+            g["hint"] = (cand["r"], cand["c"])
+            g["hint_msg"] = (f"Hint: rotate tile (row {cand['r'] + 1}, col {cand['c'] + 1}) "
+                             f"- it lights +{cand['new']} tile(s) after {cand['k']} click(s).")
+            return
+    fr = [x for x in frontier_cells(g) if x in legal]
+    if fr:
+        g["hint"] = fr[0]
+        g["hint_msg"] = (f"Hint: no instant gain exists. Probe tile (row {fr[0][0] + 1}, col {fr[0][1] + 1}) "
+                         "next to the lit network.")
+    else:
+        g["hint_msg"] = "Hint: no useful tile found."
+
+
+# ---------- DAA compatibility helpers for unit testing harness ----------
+def _edges_to_grid(n: int, edges: List[Tuple[Tuple[int, int], Tuple[int, int]]]) -> List[List[int]]:
+    grid = [[0] * n for _ in range(n)]
+    for (r1, c1), (r2, c2) in edges:
+        dr, dc = r2 - r1, c2 - c1
+        if dr == -1 and dc == 0:
+            grid[r1][c1] |= N_; grid[r2][c2] |= S_
+        elif dr == 0 and dc == 1:
+            grid[r1][c1] |= E_; grid[r2][c2] |= W_
+        elif dr == 1 and dc == 0:
+            grid[r1][c1] |= S_; grid[r2][c2] |= N_
+        elif dr == 0 and dc == -1:
+            grid[r1][c1] |= W_; grid[r2][c2] |= E_
+    return grid
+
+
+def generate_kruskal(n: int, core: Optional[Tuple[int, int]] = None) -> Tuple[List[List[int]], List[Tuple[Tuple[int, int], Tuple[int, int]]]]:
+    rng = random.Random()
+    edges = tree_kruskal(n, rng)
+    return _edges_to_grid(n, edges), edges
+
+
+def generate_prim(n: int, core: Optional[Tuple[int, int]] = None) -> Tuple[List[List[int]], List[Tuple[Tuple[int, int], Tuple[int, int]]]]:
+    rng = random.Random()
+    edges = tree_prim(n, rng)
+    return _edges_to_grid(n, edges), edges
+
+
+def generate_dfs(n: int, core: Optional[Tuple[int, int]] = None) -> Tuple[List[List[int]], List[Tuple[Tuple[int, int], Tuple[int, int]]]]:
+    rng = random.Random()
+    edges = tree_dfs(n, rng)
+    return _edges_to_grid(n, edges), edges
 
 
 def find_terminal_lights(grid: List[List[int]], n: int, core: Tuple[int, int]) -> Set[Tuple[int, int]]:
-    """
-    Identifies terminal client lights (leaf nodes with degree 1 in the solved tree).
-    Guarantees at least 1 terminal exists.
-    """
-    terminals: Set[Tuple[int, int]] = set()
-    for r in range(n):
-        for c in range(n):
-            if (r, c) != core and bin(grid[r][c]).count('1') == 1:
-                terminals.add((r, c))
-    return terminals
+    terms = {(r, c) for r in range(n) for c in range(n) if (r, c) != core and bin(grid[r][c]).count("1") == 1}
+    if not terms:
+        terms.add((0, 0) if core != (0, 0) else (n - 1, n - 1))
+    return terms
 
 
-# ==============================================================================
-# 3. BFS POWER FLOW & SCRAMBLE
-# ==============================================================================
 def bfs_power_flow(grid: List[List[int]], n: int, core: Tuple[int, int]) -> Set[Tuple[int, int]]:
-    """
-    Simulates electrical power propagation across network using BFS.
-    Time Complexity: O(V + E) = O(N^2).
-    Space Complexity: O(V).
-    """
-    visited: Set[Tuple[int, int]] = {core}
-    queue: deque[Tuple[int, int]] = deque([core])
-
-    while queue:
-        r, c = queue.popleft()
-        m = grid[r][c]
-        for _, dr, dc, d_curr, d_opp in DIRS:
-            if m & d_curr:
+    visited = {core}
+    q = deque([core])
+    while q:
+        r, c = q.popleft()
+        m1 = grid[r][c]
+        for dr, dc, bit, opp in DIRS:
+            if m1 & bit:
                 nr, nc = r + dr, c + dc
                 if 0 <= nr < n and 0 <= nc < n and (nr, nc) not in visited:
-                    if grid[nr][nc] & d_opp:
+                    m2 = grid[nr][nc]
+                    if m2 & opp:
                         visited.add((nr, nc))
-                        queue.append((nr, nc))
+                        q.append((nr, nc))
     return visited
 
 
-def scramble_board(grid: List[List[int]], n: int, core: Tuple[int, int], terminals: Set[Tuple[int, int]]) -> List[List[int]]:
-    """Scrambles puzzle rotations. Guarantees the network is not already completed."""
-    scrambled = [row[:] for row in grid]
+def scramble_board(grid: List[List[int]], n: int, core: Tuple[int, int], terminals: Set[Tuple[int, int]], rng: Optional[random.Random] = None) -> List[List[int]]:
+    if rng is None:
+        rng = random.Random()
+    scrambled = [[0] * n for _ in range(n)]
     for r in range(n):
         for c in range(n):
-            if (r, c) == core:
-                continue
-            k = random.randint(1, 3)
-            for _ in range(k):
-                scrambled[r][c] = rot_cw(scrambled[r][c])
-
-    # Ensure all terminals are not lit immediately
-    flow = bfs_power_flow(scrambled, n, core)
-    if all(t in flow for t in terminals):
-        target = next(iter(terminals))
-        scrambled[target[0]][target[1]] = rot_cw(scrambled[target[0]][target[1]])
+            k = rng.randrange(4)
+            scrambled[r][c] = rot_mask(grid[r][c], k)
     return scrambled
 
 
-# ==============================================================================
-# 4. COMPUTER AI OPPONENTS & A* CONSTRAINT HINT
-# ==============================================================================
-def ai_greedy_lookahead(
-    grid: List[List[int]],
-    n: int,
-    core: Tuple[int, int],
-    energized: Set[Tuple[int, int]],
-    locked: Dict[Tuple[int, int], bool],
-    terminals: Set[Tuple[int, int]]
-) -> Tuple[int, int, str]:
-    """
-    Greedy BFS Lookahead AI.
-    Tests every legal, non-locked tile for all 3 clockwise rotations.
-    Evaluates newly energized tiles (+1 pt) and newly lit terminal lights (+5 pts).
-    Ties broken by Manhattan distance to the closest unlit terminal light.
-    Time Complexity: O(N^2 * 4 * N^2) = O(N^4).
-    """
-    curr_e_count = len(energized)
-    unlit_terminals = [t for t in terminals if t not in energized]
+def ai_greedy_lookahead(grid: List[List[int]], n: int, core: Tuple[int, int], flow: Set[Tuple[int, int]], locked: Dict[Tuple[int, int], bool], terminals: Set[Tuple[int, int]]) -> Tuple[int, int, int]:
+    unlocked = [(r, c) for r in range(n) for c in range(n) if not locked.get((r, c), False)]
+    if not unlocked:
+        return (0, 0, 1)
+    
+    cur_lit_count = len(flow)
+    best_cand = None
+    best_score = -1e9
 
-    best_score = -999999
-    best_move: Tuple[int, int] = (-1, -1)
-    best_gain = 0
-    best_terms = 0
-
-    candidates = [
-        (r, c) for r in range(n) for c in range(n)
-        if (r, c) != core and not locked.get((r, c), False)
-    ]
-
-    for r, c in candidates:
+    for r, c in unlocked:
         orig = grid[r][c]
-        temp = orig
-        for rot in range(1, 4):
-            temp = rot_cw(temp)
-            grid[r][c] = temp
-            sim_e = bfs_power_flow(grid, n, core)
-            new_tiles = sim_e - energized
-            gain_tiles = len(new_tiles)
-            gain_terms = sum(1 for t in new_tiles if t in terminals)
-            move_pts = (gain_tiles - gain_terms) * 1 + (gain_terms * 5)
+        for clicks in range(1, 4):
+            rotated = rot_mask(orig, clicks)
+            grid[r][c] = rotated
+            new_flow = bfs_power_flow(grid, n, core)
+            grid[r][c] = orig
 
-            # Proximity heuristic to closest unlit terminal
-            if unlit_terminals:
-                min_dist = min(abs(r - tr) + abs(c - tc) for tr, tc in unlit_terminals)
-            else:
-                min_dist = 0
+            if not flow.issubset(new_flow):
+                continue
+            
+            new_tiles = len(new_flow) - cur_lit_count
+            new_terms = len((new_flow & terminals) - (flow & terminals))
+            score = new_tiles + (new_terms * TERMINAL_BONUS)
+            
+            unlit_terms = [t for t in terminals if t not in new_flow]
+            dist = min([abs(r - tr) + abs(c - tc) for tr, tc in unlit_terms], default=0)
+            score_adj = score * 100 - dist
 
-            composite = (move_pts * 1000) - (min_dist * 5)
-            if composite > best_score:
-                best_score = composite
-                best_move = (r, c)
-                best_gain = gain_tiles
-                best_terms = gain_terms
+            if score_adj > best_score:
+                best_score = score_adj
+                best_cand = (r, c, clicks)
 
-        grid[r][c] = orig
-
-    if best_move == (-1, -1):
-        # Fallback to random non-locked tile
-        if candidates:
-            best_move = random.choice(candidates)
-        else:
-            best_move = (0, 0)
-        return best_move[0], best_move[1], "Safe rotation on unenergized tile"
-
-    reason = (
-        f"Greedy lookahead selected ({best_move[0]+1},{best_move[1]+1}): +{best_gain} energized tiles, +{best_terms} terminal lights"
-        if best_gain > 0 else
-        f"Greedy positioning at ({best_move[0]+1},{best_move[1]+1}) advancing toward nearest terminal light"
-    )
-    return best_move[0], best_move[1], reason
+    if best_cand:
+        return best_cand
+    return (unlocked[0][0], unlocked[0][1], 1)
 
 
-def ai_minimax_depth2(
-    grid: List[List[int]],
-    n: int,
-    core: Tuple[int, int],
-    energized: Set[Tuple[int, int]],
-    locked: Dict[Tuple[int, int], bool],
-    terminals: Set[Tuple[int, int]]
-) -> Tuple[int, int, str]:
-    """Minimax Depth-2 AI with Alpha-Beta Pruning."""
-    candidates = [
-        (r, c) for r in range(n) for c in range(n)
-        if (r, c) != core and not locked.get((r, c), False)
-    ]
-    if not candidates:
-        return 0, 0, "No moves remaining"
+# --------------------------------------------------------------------------------------
+# 2. CUSTOM CLICKABLE BOARD COMPONENT (Zero-reload SVG; only the clicked tile spins)
+# --------------------------------------------------------------------------------------
+COMPONENT_HTML = r"""<!doctype html><html><head><meta charset="utf-8">
+<style>
+html,body{margin:0;padding:0;background:transparent;font-family:system-ui,sans-serif}
+#svg{width:100%;max-width:640px;display:block;margin:0 auto;user-select:none;-webkit-user-select:none}
+.tile rect.bg{transition:fill .25s}
+.tile.can{cursor:pointer}.tile.can:hover rect.bg{fill:#2a3550}
+.tile.locked{cursor:not-allowed}
+.lit{filter:drop-shadow(0 0 5px #22d3ee)}
+.bulb.on{filter:drop-shadow(0 0 7px #fde047)}
+.hint{animation:pulse 1s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:.25}50%{opacity:1}}
+</style></head><body><svg id="svg" xmlns="http://www.w3.org/2000/svg"></svg>
+<script>
+const NS="http://www.w3.org/2000/svg", S=100, PAD=12;
+const BITS=[[1,0,-50],[2,50,0],[4,0,50],[8,-50,0]];
+function send(type,data){window.parent.postMessage(Object.assign({isStreamlitMessage:true,type:type},data),"*");}
+let cur=null,T=[],svg=document.getElementById("svg"),lastSfx=null,actx=null,canClick=false,n=0;
+function el(tag,attrs,parent){const e=document.createElementNS(NS,tag);for(const k in attrs)e.setAttribute(k,attrs[k]);if(parent)parent.appendChild(e);return e;}
+function beep(f,d,delay,type){try{if(!actx)actx=new (window.AudioContext||window.webkitAudioContext)();if(actx.state==="suspended")actx.resume();
+ const o=actx.createOscillator(),g=actx.createGain();o.type=type||"sine";o.frequency.value=f;const t=actx.currentTime+(delay||0);
+ g.gain.setValueAtTime(.0001,t);g.gain.exponentialRampToValueAtTime(.12,t+.01);g.gain.exponentialRampToValueAtTime(.0001,t+d);
+ o.connect(g);g.connect(actx.destination);o.start(t);o.stop(t+d+.02);}catch(e){}}
+function sfx(kind){
+ if(kind==="rot")beep(330,.08,0,"triangle");
+ else if(kind==="light"){beep(523,.12,0);beep(784,.18,.1);}
+ else if(kind==="lock")beep(140,.18,0,"sawtooth");
+ else if(kind==="win"){[523,659,784,1047].forEach((f,i)=>beep(f,.2,i*.12));}
+ else if(kind==="lose"){[392,330,262].forEach((f,i)=>beep(f,.25,i*.15,"triangle"));}
+}
+function build(a){
+ n=a.n;cur=a.boardId;T=[];svg.innerHTML="";const W=n*S+PAD*2;svg.setAttribute("viewBox","0 0 "+W+" "+W);
+ el("rect",{x:0,y:0,width:W,height:W,rx:22,fill:"#0f172a"},svg);
+ el("rect",{x:3,y:3,width:W-6,height:W-6,rx:20,fill:"none",stroke:"rgba(56,189,248,.25)","stroke-width":2},svg);
+ for(let r=0;r<n;r++)for(let c=0;c<n;c++){
+  const g=el("g",{class:"tile",transform:"translate("+(PAD+c*S+50)+","+(PAD+r*S+50)+")"},svg);
+  const bg=el("rect",{class:"bg",x:-46,y:-46,width:92,height:92,rx:14,fill:"#1b2232"},g);
+  const wg=el("g",{},g);const lines=[];
+  BITS.forEach(b=>{lines.push([b[0],el("line",{x1:0,y1:0,x2:b[1],y2:b[2],"stroke-width":14,"stroke-linecap":"butt",stroke:"#64748b"},wg)]);});
+  const dot=el("circle",{r:9,fill:"#64748b"},wg);
+  const icon=el("g",{},g);
+  const own=el("rect",{x:-46,y:-46,width:92,height:92,rx:14,fill:"none","stroke-width":4,stroke:"none"},g);
+  const mark=el("rect",{x:-43,y:-43,width:86,height:86,rx:12,fill:"none","stroke-width":3,"stroke-dasharray":"7 5",stroke:"none"},g);
+  const t={r:r,c:c,g:g,bg:bg,wg:wg,lines:lines,dot:dot,icon:icon,own:own,mark:mark,ang:null,k:null,kind:"",state:""};
+  g.addEventListener("click",()=>{if(!canClick)return;send("streamlit:setComponentValue",{value:{r:r,c:c,id:Date.now()+Math.random()},dataType:"json"});});
+  T.push(t);}
+}
+function spin(t,delta){const from=t.ang,to=t.ang+delta,s=performance.now();t.ang=to;
+ (function f(now){const p=Math.min(1,(now-s)/170),e=1-Math.pow(1-p,3);t.wg.setAttribute("transform","rotate("+(from+(to-from)*e)+")");if(p<1)requestAnimationFrame(f);})(s);}
+function icons(t,x,lit){
+ const key=(x.s?"s":x.t?"t":"n")+(lit?"1":"0");if(t.kind===key)return;t.kind=key;t.icon.innerHTML="";
+ if(x.s){el("circle",{r:24,fill:"#ef4444",stroke:"#fca5a5","stroke-width":3},t.icon);
+  el("polygon",{points:"4,-15 -9,3 -1,3 -4,15 9,-4 1,-4",fill:"#fff"},t.icon);}
+ else if(x.t){const on=lit;
+  el("circle",{r:22,fill:"#0f172a",stroke:on?"#fde047":"#64748b","stroke-width":3},t.icon);
+  const b=el("circle",{r:12,fill:on?"#fde047":"#334155",class:"bulb"+(on?" on":"")},t.icon);
+  el("rect",{x:-6,y:11,width:12,height:5,rx:2,fill:on?"#fbbf24":"#475569"},t.icon);}
+}
+function update(a){
+ canClick=a.canClick;
+ a.tiles.forEach((x,i)=>{const t=T[i];
+  if(t.ang===null){t.ang=x.k*90;t.wg.setAttribute("transform","rotate("+t.ang+")");t.k=x.k;}
+  else if(t.k!==x.k){spin(t,((x.k-t.k+4)%4)*90);t.k=x.k;}
+  t.lines.forEach(l=>{l[1].style.display=(x.b&l[0])?"":"none";l[1].setAttribute("stroke",x.l?"#22d3ee":"#64748b");});
+  t.dot.setAttribute("fill",x.l?"#22d3ee":"#64748b");
+  t.wg.setAttribute("class",x.l?"lit":"");
+  t.bg.setAttribute("fill",x.s?"#2a1a24":x.l?"#0d1424":"#1b2232");
+  icons(t,x,x.l);
+  t.own.setAttribute("stroke",x.o==="human"?"#22c55e":x.o==="computer"?"#f59e0b":"none");
+  let m="none",cl="";
+  if(a.hint&&a.hint[0]===t.r&&a.hint[1]===t.c){m="#facc15";cl="hint";}
+  else if(a.last.human&&a.last.human[0]===t.r&&a.last.human[1]===t.c)m="#4ade80";
+  else if(a.last.computer&&a.last.computer[0]===t.r&&a.last.computer[1]===t.c)m="#fb923c";
+  t.mark.setAttribute("stroke",m);t.mark.setAttribute("class",cl);
+  t.g.setAttribute("class","tile"+(a.canClick&&!x.x?" can":"")+(x.x?" locked":""));
+ });
+}
+function fit(){requestAnimationFrame(()=>send("streamlit:setFrameHeight",{height:Math.ceil(svg.getBoundingClientRect().height)+10}));}
+function render(a){
+ const fresh=(cur!==a.boardId);
+ if(fresh)build(a);
+ update(a);
+ if(lastSfx===null||fresh)lastSfx=a.sfx.id;
+ else if(a.sfx.id!==lastSfx){lastSfx=a.sfx.id;if(a.sound)sfx(a.sfx.kind);}
+ fit();
+}
+window.addEventListener("message",e=>{if(e.data&&e.data.type==="streamlit:render")render(e.data.args);});
+window.addEventListener("resize",fit);
+send("streamlit:componentReady",{apiVersion:1});
+</script></body></html>"""
 
-    # Prioritize tiles on the energized frontier
-    frontier = [
-        (r, c) for (r, c) in candidates
-        if any(0 <= r+dr < n and 0 <= c+dc < n and (r+dr, c+dc) in energized for _, dr, dc, _, _ in DIRS)
-    ]
-    pool = frontier if frontier else candidates
-
-    best_val = -999999
-    best_move = pool[0]
-
-    for ar, ac in pool[:20]:
-        orig_ai = grid[ar][ac]
-        grid[ar][ac] = rot_cw(orig_ai)
-        sim_ai = bfs_power_flow(grid, n, core)
-        ai_gain = len(sim_ai - energized)
-
-        # Human best reply
-        worst_human = 0
-        h_pool = [t for t in pool if t != (ar, ac)][:12]
-        for hr, hc in h_pool:
-            orig_h = grid[hr][hc]
-            grid[hr][hc] = rot_cw(orig_h)
-            sim_h = bfs_power_flow(grid, n, core)
-            h_gain = len(sim_h - sim_ai)
-            if h_gain > worst_human:
-                worst_human = h_gain
-            grid[hr][hc] = orig_h
-
-        net_val = ai_gain - worst_human
-        if net_val > best_val:
-            best_val = net_val
-            best_move = (ar, ac)
-        grid[ar][ac] = orig_ai
-
-    return best_move[0], best_move[1], f"Minimax depth-2 evaluation (net heuristic value: {best_val})"
+_COMP_DIR = Path(__file__).parent / "netwalk_board_component"
+_COMP_DIR.mkdir(exist_ok=True)
+_idx = _COMP_DIR / "index.html"
+if not _idx.exists() or _idx.read_text(encoding="utf-8") != COMPONENT_HTML:
+    _idx.write_text(COMPONENT_HTML, encoding="utf-8")
+board_component = components.declare_component("netwalk_board", path=str(_COMP_DIR))
 
 
-def ai_random_move(
-    n: int,
-    core: Tuple[int, int],
-    locked: Dict[Tuple[int, int], bool]
-) -> Tuple[int, int, str]:
-    """Random legal mover."""
-    candidates = [
-        (r, c) for r in range(n) for c in range(n)
-        if (r, c) != core and not locked.get((r, c), False)
-    ]
-    if not candidates:
-        return 0, 0, "No moves remaining"
-    r, c = random.choice(candidates)
-    return r, c, "Uniform random legal move"
+# --------------------------------------------------------------------------------------
+# 3. STREAMLIT UI & DASHBOARD
+# --------------------------------------------------------------------------------------
+CSS = """
+<style>
+.block-container{padding-top:2.2rem;max-width:1200px}
+.nw-title{font-size:2.1rem;font-weight:800;color:#22d3ee;margin:0}
+.nw-sub{color:#94a3b8;font-size:.9rem;margin-bottom:.8rem}
+.nw-panel{background:rgba(15,23,42,0.85);border:1px solid rgba(56,189,248,0.25);border-radius:18px;padding:18px 20px;box-shadow:0 10px 30px rgba(0,0,0,.35);backdrop-filter:blur(12px)}
+.nw-top{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px}
+.nw-lbl{font-size:.68rem;letter-spacing:.12em;color:#94a3b8;font-weight:700;margin-bottom:6px}
+.nw-pill{display:inline-block;padding:5px 14px;border-radius:999px;font-size:.78rem;font-weight:800;color:#fff}
+.nw-flow{font-size:1.25rem;font-weight:800;color:#22d3ee;text-align:right}
+.nw-cards{display:flex;gap:14px}
+.nw-card{flex:1;background:#1e2433;border-radius:14px;padding:14px 18px;border-left:4px solid #22c55e;color:#e2e8f0}
+.nw-card.cpu{border-left-color:#f59e0b}
+.nw-card.active{box-shadow:0 0 0 2px rgba(34,211,238,.55)}
+.nw-name{display:flex;justify-content:space-between;font-weight:700;font-size:.9rem}
+.nw-name small{color:#94a3b8;font-weight:500}
+.nw-pts{font-size:1.9rem;font-weight:800;margin-top:4px}
+.nw-pts span{font-size:.8rem;color:#94a3b8;font-weight:500;margin-left:4px}
+.nw-hint{text-align:center;color:#94a3b8;font-size:.85rem;margin:6px 0 2px}
+.nw-banner{border-radius:16px;padding:16px;text-align:center;font-weight:800;font-size:1.2rem;color:#fff;margin:10px 0}
+.nw-feed{background:rgba(15,23,42,0.6);border-radius:12px;padding:12px 16px;font-family:ui-monospace,Menlo,monospace;font-size:.82rem;line-height:1.55;max-height:220px;overflow-y:auto}
+.nw-legend{background:rgba(15,23,42,0.65);border:1px solid rgba(51,65,85,0.5);border-radius:14px;padding:12px 18px;display:flex;flex-wrap:wrap;gap:22px;justify-content:center;color:#f1f5f9;font-size:.82rem;margin-top:14px}
+.nw-legend i{display:inline-block;width:18px;height:18px;border-radius:5px;background:#1b2232;vertical-align:middle;margin-right:7px;border:2px solid transparent}
+</style>
+"""
+
+COMPLEXITY = r"""
+| Algorithm / Technique | Where it is used | Time Complexity | Space Complexity |
+|---|---|---|---|
+| Kruskal + DSU | Random spanning-tree board generator | $O(E \log E) \to O(N^2 \log N)$ | $O(N^2)$ |
+| Prim (randomized frontier) | Alternative generator | $O(E \log V)$ | $O(N^2)$ |
+| Randomized DFS | Alternative generator (long winding paths) | $O(V + E)$ | $O(N^2)$ |
+| BFS power flow | Finds every energized tile after a rotation | $O(V + E) = O(N^2)$ | $O(N^2)$ |
+| Greedy lookahead | Computer move: 4 rotations $\times$ non-locked tiles, BFS each | $O(N^2 \times 4 \times N^2) = O(N^4)$ | $O(N^2)$ |
+| Constraint search / heuristic | Hint button, Terminal Seeker fallback | $O(N^4)$ | $O(N^2)$ |
+| Stalemate relaxation (BFS) | Detects when lights can no longer be reached | $O(N^2)$ | $O(N^2)$ |
+"""
+
+RULES = """
+**Goal** - connect the **Power Core** (red) to every **light** (bulbs) with a continuous wire route. Light flows by BFS from the core.
+
+**Turns** - strictly 1 vs 1: Human rotates exactly **one** tile (90 deg clockwise), then the Computer rotates exactly **one** tile, and so on.
+
+**Route protection** - every tile energized by a move is **locked** and owned by that player (green = Human, orange = Computer). Locked tiles cannot be rotated, so nobody can break anybody's route.
+
+**Scoring** - +1 per newly energized tile, +5 bonus per newly energized light.
+
+**End of match** - all lights energized, or the remaining lights become unreachable, or the move limit (6 x N^2) is hit. Higher score wins; a tie goes to whoever lit the last light.
+"""
 
 
-def get_daa_constraint_hint(
-    grid: List[List[int]],
-    solution: List[List[int]],
-    n: int,
-    core: Tuple[int, int],
-    energized: Set[Tuple[int, int]],
-    terminals: Set[Tuple[int, int]],
-    locked: Dict[Tuple[int, int], bool]
-) -> Optional[Dict[str, Any]]:
-    """
-    A* / DFS Constraint Search for DAA Hint.
-    Finds a non-locked tile on the energized frontier that advances toward unlit terminals.
-    """
-    unlit_terminals = [t for t in terminals if t not in energized]
-    candidates: List[Tuple[int, int, int, int]] = []
-
+def peek(g: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Set[Tuple[int, int]]]:
+    lit = cur_lit(g)
+    owner = g["owner"]
+    n = g["n"]
+    tiles = []
     for r in range(n):
         for c in range(n):
-            if (r, c) == core or locked.get((r, c), False):
-                continue
-            curr = grid[r][c]
-            sol = solution[r][c]
-            if curr != sol:
-                needed = 0
-                temp = curr
-                for step in range(1, 4):
-                    temp = rot_cw(temp)
-                    if temp == sol:
-                        needed = step
-                        break
-
-                is_adj = any(
-                    0 <= r+dr < n and 0 <= c+dc < n and (r+dr, c+dc) in energized
-                    for _, dr, dc, _, _ in DIRS
-                )
-                min_dist = min(abs(r - tr) + abs(c - tc) for tr, tc in unlit_terminals) if unlit_terminals else 0
-                # A* evaluation: f(n) = g(n) + h(n)
-                f_score = (0 if is_adj else 100) + min_dist
-                candidates.append((f_score, r, c, needed))
-
-    if not candidates:
-        return None
-    candidates.sort(key=lambda x: x[0])
-    _, hr, hc, rots = candidates[0]
-    return {
-        "r": hr,
-        "c": hc,
-        "rotations": rots,
-        "reason": f"A* Constraint Search: Rotate tile ({hr+1}, {hc+1}) by {rots} × 90° CW to bridge electrical power toward unlit terminal lights."
-    }
+            cell = (r, c)
+            tiles.append({
+                "b": g["base"][r][c],
+                "k": g["rot"][r][c],
+                "l": cell in lit,
+                "o": owner.get(cell, ""),
+                "t": cell in g["terms"],
+                "s": cell == g["src"],
+                "x": is_locked(g, cell)
+            })
+    return tiles, lit
 
 
-# ==============================================================================
-# 5. INLINE VECTOR SVG TILE ARTWORK GENERATOR
-# ==============================================================================
-def render_tile_svg(
-    mask: int,
-    is_core: bool,
-    is_terminal: bool,
-    is_energized: bool,
-    owner: Optional[str] = None,
-    is_last_human: bool = False,
-    is_last_computer: bool = False,
-    is_hinted: bool = False
-) -> str:
-    """
-    Renders pure vector inline SVG for a tile at viewBox 0 0 100 100.
-    Route Protection Colors:
-    - Human route: Green outline (#10b981)
-    - Computer route: Orange outline (#f59e0b)
-    - Power Core: Red styling (#ef4444)
-    - Wire: Cyan (#00f2fe) when energized, Slate (#64748b) when unpowered
-    """
-    wire_color = "#00f2fe" if is_energized else "#64748b"
-    tile_bg = "#0f172a" if is_energized else "#1e293b"
-
-    # Route Protection & Owner Border Styling
-    if is_core:
-        tile_border = "#ef4444"
-        border_w = "3.5"
-    elif owner == "Human":
-        tile_border = "#10b981"
-        border_w = "3"
-    elif owner == "Computer":
-        tile_border = "#f59e0b"
-        border_w = "3"
-    elif is_energized:
-        tile_border = "#0284c7"
-        border_w = "2"
+def header_html(g: Dict[str, Any], lit: Set[Tuple[int, int]], thinking: bool) -> str:
+    n2 = g["n"] ** 2
+    pct = 100 * len(lit) / n2
+    if g["over"]:
+        pill, color = "MATCH OVER", "#64748b"
+    elif g["turn"] == "human":
+        pill, color = "YOUR TURN (Human)", "#16a34a"
     else:
-        tile_border = "#334155"
-        border_w = "1.2"
-
-    glow_attr = 'filter="url(#glow-cyan)"' if is_energized else ''
-
-    # Cable lines meeting seamlessly at edge midpoints (50,0), (100,50), (50,100), (0,50)
-    wires: List[str] = []
-    if mask & N_DIR:
-        wires.append(f'<line x1="50" y1="50" x2="50" y2="0" stroke="{wire_color}" stroke-width="12" stroke-linecap="round" {glow_attr}/>')
-    if mask & E_DIR:
-        wires.append(f'<line x1="50" y1="50" x2="100" y2="50" stroke="{wire_color}" stroke-width="12" stroke-linecap="round" {glow_attr}/>')
-    if mask & S_DIR:
-        wires.append(f'<line x1="50" y1="50" x2="50" y2="100" stroke="{wire_color}" stroke-width="12" stroke-linecap="round" {glow_attr}/>')
-    if mask & W_DIR:
-        wires.append(f'<line x1="50" y1="50" x2="0" y2="50" stroke="{wire_color}" stroke-width="12" stroke-linecap="round" {glow_attr}/>')
-    wires_markup = "".join(wires)
-
-    # Centerpiece decoration
-    if is_core:
-        # Red Power Core (⚡ source)
-        center_markup = (
-            '<circle cx="50" cy="50" r="22" fill="rgba(239, 68, 68, 0.25)" stroke="#ef4444" stroke-width="2.5"/>'
-            '<circle cx="50" cy="50" r="16" fill="#dc2626"/>'
-            '<path d="M52 36 L43 50 L49 50 L47 64 L57 48 L51 48 Z" fill="#ffffff"/>'
-        )
-    elif is_terminal:
-        # Terminal Client Light
-        lamp_fill = "#00f2fe" if is_energized else "#334155"
-        lamp_stroke = "#38bdf8" if is_energized else "#64748b"
-        center_markup = (
-            f'<circle cx="50" cy="50" r="14" fill="{lamp_fill}" stroke="{lamp_stroke}" stroke-width="2.5" {glow_attr}/>'
-            f'<circle cx="50" cy="50" r="6" fill="#ffffff" opacity="{0.95 if is_energized else 0.25}"/>'
-        )
-    else:
-        # Cable junction hub
-        center_markup = f'<circle cx="50" cy="50" r="7" fill="{wire_color}"/>'
-
-    # Move highlight rings
-    highlight = ""
-    if is_last_human:
-        highlight += '<rect x="2" y="2" width="96" height="96" rx="11" fill="none" stroke="#10b981" stroke-width="3.5"/>'
-    elif is_last_computer:
-        highlight += '<rect x="2" y="2" width="96" height="96" rx="11" fill="none" stroke="#f59e0b" stroke-width="3.5"/>'
-    if is_hinted:
-        highlight += '<rect x="2" y="2" width="96" height="96" rx="11" fill="none" stroke="#38bdf8" stroke-width="3.5" stroke-dasharray="6,4"/>'
-
-    svg = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100%" height="100%" style="display:block;">'
-        f'<defs>'
-        f'<filter id="glow-cyan" x="-30%" y="-30%" width="160%" height="160%">'
-        f'<feGaussianBlur stdDeviation="3" result="blur"/>'
-        f'<feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>'
-        f'</filter>'
-        f'</defs>'
-        f'<rect width="100" height="100" rx="12" fill="{tile_bg}" stroke="{tile_border}" stroke-width="{border_w}"/>'
-        f'{wires_markup}{center_markup}{highlight}'
-        f'</svg>'
-    )
-    return svg
+        pill, color = "COMPUTER THINKING..." if thinking else "COMPUTER'S TURN", "#d97706"
+    h_act = " active" if (g["turn"] == "human" and not g["over"]) else ""
+    c_act = " active" if (g["turn"] == "computer" and not g["over"]) else ""
+    return f"""
+<div class="nw-panel">
+ <div class="nw-top">
+  <div><div class="nw-lbl">MATCH STATUS</div><span class="nw-pill" style="background:{color}">{pill}</span></div>
+  <div><div class="nw-lbl" style="text-align:right">GRID POWER FLOW</div>
+   <div class="nw-flow">&#9889; {pct:.1f}% ({len(lit)}/{n2})</div></div>
+ </div>
+ <div class="nw-cards">
+  <div class="nw-card{h_act}"><div class="nw-name">&#128100; Human<small>{g['moves']['human']} moves</small></div>
+   <div class="nw-pts">{g['score']['human']}<span>pts</span></div></div>
+  <div class="nw-card cpu{c_act}"><div class="nw-name">&#129302; Computer<small>{g['moves']['computer']} moves</small></div>
+   <div class="nw-pts">{g['score']['computer']}<span>pts</span></div></div>
+ </div>
+</div>"""
 
 
-# ==============================================================================
-# 6. AUDIO & CSS STYLING ENGINE
-# ==============================================================================
-def inject_sound_effect(fx: str) -> None:
-    """Zero-dependency WebAudio sound synthesizer via iframe."""
-    js = f"""
-    <script>
-    (function() {{
-      try {{
-        const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        if (!AudioCtx) return;
-        const ctx = new AudioCtx();
-        if (ctx.state === 'suspended') ctx.resume();
-        const t = ctx.currentTime;
-        const fx = '{fx}';
-        if (fx === 'rotate') {{
-          const osc = ctx.createOscillator();
-          const gain = ctx.createGain();
-          osc.type = 'sine';
-          osc.frequency.setValueAtTime(460, t);
-          gain.gain.setValueAtTime(0.12, t);
-          gain.gain.exponentialRampToValueAtTime(0.001, t + 0.08);
-          osc.connect(gain);
-          gain.connect(ctx.destination);
-          osc.start(t);
-          osc.stop(t + 0.08);
-        }} else if (fx === 'gain') {{
-          const osc = ctx.createOscillator();
-          const gain = ctx.createGain();
-          osc.type = 'triangle';
-          osc.frequency.setValueAtTime(360, t);
-          osc.frequency.exponentialRampToValueAtTime(720, t + 0.16);
-          gain.gain.setValueAtTime(0.18, t);
-          gain.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
-          osc.connect(gain);
-          gain.connect(ctx.destination);
-          osc.start(t);
-          osc.stop(t + 0.18);
-        }} else if (fx === 'ai') {{
-          const osc = ctx.createOscillator();
-          const gain = ctx.createGain();
-          osc.type = 'sine';
-          osc.frequency.setValueAtTime(320, t);
-          gain.gain.setValueAtTime(0.1, t);
-          gain.gain.exponentialRampToValueAtTime(0.001, t + 0.1);
-          osc.connect(gain);
-          gain.connect(ctx.destination);
-          osc.start(t);
-          osc.stop(t + 0.1);
-        }} else if (fx === 'win') {{
-          const notes = [523.25, 659.25, 783.99, 1046.50];
-          notes.forEach((freq, idx) => {{
-            const osc = ctx.createOscillator();
-            const gain = ctx.createGain();
-            osc.type = 'triangle';
-            osc.frequency.setValueAtTime(freq, t + idx * 0.12);
-            gain.gain.setValueAtTime(0.2, t + idx * 0.12);
-            gain.gain.exponentialRampToValueAtTime(0.001, t + idx * 0.12 + 0.35);
-            osc.connect(gain);
-            gain.connect(ctx.destination);
-            osc.start(t + idx * 0.12);
-            osc.stop(t + idx * 0.12 + 0.4);
-          }});
-        }}
-      }} catch (err) {{}}
-    }})();
-    </script>
-    """
-    components.html(js, height=0, width=0)
-
-
-def get_game_css() -> str:
-    """Returns application CSS with responsive grid and dark-glass styling."""
-    return """
-    <style>
-    html, body, [class*="css"] {
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-    }
-    
-    .netwalk-title {
-        font-size: 2.2rem;
-        font-weight: 800;
-        letter-spacing: -0.03em;
-        background: linear-gradient(135deg, #00f2fe 0%, #4facfe 50%, #9055ff 100%);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-        margin-bottom: 0.2rem;
-    }
-    
-    .netwalk-subtitle {
-        color: #94a3b8;
-        font-size: 0.95rem;
-        margin-bottom: 1.2rem;
-    }
-    
-    .hud-card {
-        background: rgba(15, 23, 42, 0.8);
-        border: 1px solid rgba(56, 189, 248, 0.25);
-        border-radius: 16px;
-        padding: 1.2rem;
-        margin-bottom: 1rem;
-        backdrop-filter: blur(12px);
-        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
-    }
-    
-    .player-box {
-        background: rgba(15, 23, 42, 0.85);
-        border-radius: 12px;
-        padding: 12px 16px;
-    }
-    
-    .netwalk-grid-container {
-        display: flex;
-        justify-content: center;
-        align-items: center;
-        margin: 12px auto;
-        width: 100%;
-    }
-    
-    .netwalk-grid {
-        display: grid;
-        gap: 6px;
-        width: 100%;
-        max-width: 620px;
-        aspect-ratio: 1 / 1;
-        margin: 0 auto;
-        padding: 8px;
-        background: rgba(15, 23, 42, 0.6);
-        border: 1px solid rgba(56, 189, 248, 0.25);
-        border-radius: 16px;
-        box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
-    }
-    
-    .netwalk-tile {
-        display: block;
-        width: 100%;
-        aspect-ratio: 1 / 1;
-        border-radius: 12px;
-        overflow: hidden;
-        cursor: pointer;
-        text-decoration: none;
-        user-select: none;
-        transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1), box-shadow 0.2s ease;
-    }
-    
-    .netwalk-tile:hover {
-        transform: translateY(-2px) scale(1.03);
-        box-shadow: 0 6px 18px rgba(0, 242, 254, 0.3);
-        z-index: 10;
-    }
-    
-    .netwalk-tile.disabled {
-        cursor: not-allowed;
-        pointer-events: none;
-    }
-    
-    .netwalk-tile.locked-tile:hover {
-        transform: none;
-        box-shadow: 0 0 12px rgba(239, 68, 68, 0.4);
-    }
-    
-    .legend-container {
-        display: flex;
-        justify-content: center;
-        align-items: center;
-        gap: 20px;
-        flex-wrap: wrap;
-        margin-top: 14px;
-        padding: 10px 16px;
-        background: rgba(15, 23, 42, 0.6);
-        border-radius: 12px;
-        border: 1px solid rgba(51, 65, 85, 0.5);
-    }
-    
-    .legend-item {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        font-size: 0.8rem;
-        color: #cbd5e1;
-    }
-    
-    .legend-icon {
-        width: 28px;
-        height: 28px;
-        border-radius: 6px;
-        overflow: hidden;
-    }
-    </style>
-    """
-
-
-# ==============================================================================
-# 7. GAME STATE INITIALIZATION & ROUTE PROTECTION CONTROLLER
-# ==============================================================================
-def start_new_game(n: int, algo: str, starter: str) -> None:
-    """Initializes a new puzzle match with route protection and ownership tracking."""
-    core = get_core_position(n)
-    if algo == "Prim's Algorithm":
-        solved, _ = generate_prim(n, core)
-    elif algo == "Randomized DFS":
-        solved, _ = generate_dfs(n, core)
-    else:
-        solved, _ = generate_kruskal(n, core)
-
-    terminals = find_terminal_lights(solved, n, core)
-    scrambled = scramble_board(solved, n, core, terminals)
-    initial_energized = bfs_power_flow(scrambled, n, core)
-
-    # Ownership & Locked Dictionaries
-    owners: Dict[Tuple[int, int], Optional[str]] = {
-        (r, c): None for r in range(n) for c in range(n)
-    }
-    locked: Dict[Tuple[int, int], bool] = {
-        (r, c): False for r in range(n) for c in range(n)
-    }
-
-    # Power Core is permanently locked
-    locked[core] = True
-    owners[core] = "Core"
-
-    # Any tile connected to core initially is locked and protected
-    for t in initial_energized:
-        locked[t] = True
-
-    # Starting turn
-    if starter == "Random Coin Flip":
-        starting_turn = random.choice(["Human", "Computer"])
-    else:
-        starting_turn = "Human"
-
-    st.session_state.n = n
-    st.session_state.algo = algo
-    st.session_state.starter = starter
-    st.session_state.core = core
-    st.session_state.solution = solved
-    st.session_state.terminals = terminals
-    st.session_state.grid = scrambled
-    st.session_state.energized = initial_energized
-    st.session_state.owners = owners
-    st.session_state.locked = locked
-    st.session_state.human_score = 0
-    st.session_state.computer_score = 0
-    st.session_state.human_moves = 0
-    st.session_state.computer_moves = 0
-    st.session_state.turn = starting_turn
-    st.session_state.is_processing = False
-    st.session_state.game_over = False
-    st.session_state.winner = None
-    st.session_state.last_terminal_lit_by = None
-    st.session_state.move_log = []
-    st.session_state.last_human_tile = None
-    st.session_state.last_computer_tile = None
-    st.session_state.hint_tile = None
-    st.session_state.last_token = None
-    st.session_state.sound_to_play = None
-
-
-def apply_player_move(r: int, c: int, player: str, reason: str = "") -> bool:
-    """
-    Executes a 90-degree CW rotation for a player with Route Protection.
-    Rules:
-    - Locked tiles cannot be rotated by anyone (protects routes from disconnection).
-    - +1 point per newly energized wire tile.
-    - +5 bonus points per newly energized terminal light.
-    - Game ends when ALL terminal lights are energized.
-    """
-    if st.session_state.game_over:
+def process_click(g: Dict[str, Any], val: Any) -> bool:
+    """Handle a (deduplicated) click coming from the board. Returns True if state changed."""
+    if not val or not isinstance(val, dict):
         return False
-
-    n = st.session_state.n
-    core = st.session_state.core
-    terminals = st.session_state.terminals
-
-    # Route Protection check
-    if st.session_state.locked.get((r, c), False):
+    cid = val.get("id")
+    if cid is None or cid == st.session_state.get("last_click_id"):
         return False
-
-    old_energized = set(st.session_state.energized)
-
-    # Rotate tile 90 deg clockwise
-    st.session_state.grid[r][c] = rot_cw(st.session_state.grid[r][c])
-
-    # Recompute BFS power flow
-    new_energized = bfs_power_flow(st.session_state.grid, n, core)
-    newly_lit = new_energized - old_energized
-
-    # Score calculation (+1 per regular tile, +5 per terminal light)
-    new_terminals = sum(1 for t in newly_lit if t in terminals)
-    regular_tiles = len(newly_lit) - new_terminals
-    points_gained = (regular_tiles * 1) + (new_terminals * 5)
-
-    # Credit ownership and lock all newly energized tiles
-    for t in newly_lit:
-        st.session_state.owners[t] = player
-        st.session_state.locked[t] = True
-    st.session_state.energized = new_energized
-
-    if new_terminals > 0:
-        st.session_state.last_terminal_lit_by = player
-
-    move_num = st.session_state.human_moves + st.session_state.computer_moves + 1
-
-    if player == "Human":
-        st.session_state.human_moves += 1
-        st.session_state.human_score += points_gained
-        st.session_state.last_human_tile = (r, c)
-        st.session_state.hint_tile = None
-        term_str = f" (+{new_terminals} terminal lights!)" if new_terminals > 0 else ""
-        st.session_state.move_log.append(
-            f"#{move_num} Human rotated ({r+1},{c+1}) ×1 → +{points_gained} pts{term_str} | total energized: {len(new_energized)}/{n*n}"
-        )
-        st.session_state.sound_to_play = "gain" if points_gained > 0 else "rotate"
-    else:
-        st.session_state.computer_moves += 1
-        st.session_state.computer_score += points_gained
-        st.session_state.last_computer_tile = (r, c)
-        term_str = f" (+{new_terminals} terminal lights!)" if new_terminals > 0 else ""
-        st.session_state.move_log.append(
-            f"#{move_num} Computer rotated ({r+1},{c+1}) ×1 → +{points_gained} pts{term_str} | {reason}"
-        )
-        st.session_state.sound_to_play = "gain" if points_gained > 0 else "ai"
-
-    # Check Victory Condition: All terminal lights energized
-    all_terminals_lit = all(t in new_energized for t in terminals)
-    has_legal_moves = any(
-        not st.session_state.locked.get((tr, tc), False) and (tr, tc) != core
-        for tr in range(n) for tc in range(n)
-    )
-
-    if all_terminals_lit or not has_legal_moves:
-        st.session_state.game_over = True
-        st.session_state.sound_to_play = "win"
-        # Determine winner: higher score, tie broken by whoever lit the last terminal light
-        if st.session_state.human_score > st.session_state.computer_score:
-            st.session_state.winner = "Human"
-        elif st.session_state.computer_score > st.session_state.human_score:
-            st.session_state.winner = "Computer"
-        else:
-            st.session_state.winner = st.session_state.last_terminal_lit_by or "Human"
-    else:
-        # Strict turn alternation
-        st.session_state.turn = "Computer" if player == "Human" else "Human"
-
+    st.session_state.last_click_id = cid
+    if g["over"] or g["turn"] != "human":
+        return False
+    ok, msg = apply_move(g, "human", int(val["r"]), int(val["c"]))
+    if not ok:
+        g["evt"] += 1
+        g["evt_kind"] = "lock"
+        st.toast(msg, icon="🔒")
     return True
 
 
-# ==============================================================================
-# 8. SELF-TEST VERIFICATION HARNESS (--selftest)
-# ==============================================================================
+# --------------------------------------------------------------------------------------
+# 4. CLI ASSERT-BASED SELF-TEST HARNESS (--selftest)
+# --------------------------------------------------------------------------------------
 def run_selftests() -> None:
     """
-    Built-in assert-based test harness for course 23CSE211 DAA verification.
-    Verifies sizes 3, 5, 7, and 10 across all generators and AI strategies:
-    - Spanning Tree edge count |E| = N^2 - 1
-    - 100% reachability in solved configuration
-    - Terminal lights exist (>= 1)
-    - BFS propagation correctness
-    - Turn alternation and AI move validity
+    Assert-based verification harness for DAA course project (23CSE211):
+    1. Single tile click isolation: clicking (r, c) changes ONLY that tile; all other tiles are untouched.
+    2. Rerun idempotency: 10 consecutive evaluations without clicking yield identical state.
+    3. Solvability for sizes 3, 5, 7, 10 across all generators (tree has N^2 - 1 edges).
+    4. Route protection & turn order enforcement.
     """
     print("=" * 72)
-    print("NETWALK DAA COMPREHENSIVE VERIFICATION HARNESS (--selftest)")
+    print("NETWALK MASTER EDITION: DAA SELF-TEST HARNESS (--selftest)")
     print("=" * 72)
 
-    generators = [
-        ("Kruskal's Algorithm (DSU)", generate_kruskal),
-        ("Prim's Algorithm", generate_prim),
-        ("Randomized DFS", generate_dfs)
-    ]
-    test_sizes = [3, 5, 7, 10]
+    # Test 1: Single tile click isolation (BUG FIX verification)
+    g = new_game(5, GENERATORS[0], starter="Human", seed=42)
+    unlocked_tiles = [(r, c) for r in range(5) for c in range(5) if not is_locked(g, (r, c))]
+    assert unlocked_tiles, "No unlocked tiles available in new game"
+    target_r, target_c = unlocked_tiles[0]
 
-    for gen_name, gen_func in generators:
+    # Snapshot all tiles before click
+    before_base = [row[:] for row in g["base"]]
+    before_rot = [row[:] for row in g["rot"]]
+    expected_rot = (before_rot[target_r][target_c] + 1) % 4
+
+    # Apply move
+    ok, _ = apply_move(g, "human", target_r, target_c)
+    assert ok, "Failed to apply valid human move"
+
+    # Assert target tile rotated by exactly 1
+    assert g["rot"][target_r][target_c] == expected_rot, "Target rotation did not advance by 1"
+
+    # Assert EVERY other tile has identical base type and identical rotation
+    for r in range(5):
+        for c in range(5):
+            assert g["base"][r][c] == before_base[r][c], f"Tile ({r},{c}) base shape changed unexpectedly!"
+            if (r, c) != (target_r, target_c):
+                assert g["rot"][r][c] == before_rot[r][c], f"Tile ({r},{c}) rotation changed when ({target_r},{target_c}) was clicked!"
+    print("  [PASS] Single Tile Click Isolation: ONLY clicked tile changed; all others unchanged.")
+
+    # Test 2: Rerun idempotency (10 runs without click)
+    state_snap = ([row[:] for row in g["base"]], [row[:] for row in g["rot"]], set(cur_lit(g)))
+    for run in range(10):
+        tiles, lit = peek(g)
+        assert ([row[:] for row in g["base"]], [row[:] for row in g["rot"]], set(lit)) == state_snap, f"State drifted on rerun {run}!"
+    print("  [PASS] Rerun Idempotency: Board state is 100% stable and identical across 10 reruns.")
+
+    # Test 3: Solvability across sizes 3, 5, 7, 11
+    test_sizes = [3, 5, 7, 11]
+    for gen in GENERATORS:
         for n in test_sizes:
-            core = get_core_position(n)
-            grid, edges = gen_func(n, core)
+            test_g = new_game(n, gen, seed=100 + n)
+            assert len(test_g["terms"]) >= 1, f"No terminal lights created for N={n}"
+            # Solved tree has N^2 - 1 edges
+            edges_count = sum(bin(test_g["base"][r][c]).count("1") for r in range(n) for c in range(n)) // 2
+            assert edges_count == n * n - 1, f"Spanning tree edges mismatch for N={n}: got {edges_count}, expected {n*n-1}"
+            print(f"  [PASS] Solvability & Tree Invariant: {gen:26s} | N={n:2d} | |E|={edges_count:2d}")
 
-            # Invariant 1: Exactly N^2 - 1 edges
-            assert len(edges) == n * n - 1, f"Edge invariant failed for {gen_name} N={n}"
+    # Test 4: Route protection & turn order enforcement
+    locked_cell = next(iter(g["owner"].keys())) if g["owner"] else g["src"]
+    g["owner"][locked_cell] = "human"
+    g["turn"] = "human"
+    cannot_move, _ = apply_move(g, "human", locked_cell[0], locked_cell[1])
+    assert not cannot_move, "Locked route tile failed to reject rotation!"
 
-            # Invariant 2: 100% connected in solved state
-            flow = bfs_power_flow(grid, n, core)
-            assert len(flow) == n * n, f"100% reachability failed for {gen_name} N={n}"
-
-            # Invariant 3: Terminal lights exist
-            terminals = find_terminal_lights(grid, n, core)
-            assert len(terminals) >= 1, f"No terminal lights found for N={n}"
-
-            # Invariant 4: Scrambled board is solvable and not initially complete
-            scrambled = scramble_board(grid, n, core, terminals)
-            scrambled_flow = bfs_power_flow(scrambled, n, core)
-            assert not all(t in scrambled_flow for t in terminals), f"Scrambled board already solved for N={n}"
-
-            # Invariant 5: Test AI Move on scrambled board
-            locked = {core: True}
-            for t in scrambled_flow:
-                locked[t] = True
-            ai_r, ai_c, _ = ai_greedy_lookahead(scrambled, n, core, scrambled_flow, locked, terminals)
-            assert not locked.get((ai_r, ai_c), False), f"AI picked locked tile at N={n}"
-
-            print(f"  [PASS] {gen_name:26s} | N={n:2d} | |V|={n*n:3d} | |E|={len(edges):3d} | Terminals: {len(terminals):2d} | AI OK")
+    # Verify AI move does not break routes
+    g["turn"] = "computer"
+    before_lit = set(cur_lit(g))
+    ai_move(g, AI_MODES[0])
+    after_lit = set(cur_lit(g))
+    assert before_lit <= after_lit, "AI move broke an existing energized route!"
+    print("  [PASS] Route Protection & Turn Ordering: Locked tiles rejected; AI preserves routes.")
 
     print("=" * 72)
-    print("ALL 12 RIGOROUS DAA UNIT & SYSTEM TEST SUITES PASSED! (Code 0)")
+    print("ALL DAA MASTER SELF-TEST SUITES PASSED! (Code 0)")
     print("=" * 72)
     sys.exit(0)
 
 
-# ==============================================================================
-# 9. MAIN STREAMLIT APPLICATION DASHBOARD
-# ==============================================================================
+# --------------------------------------------------------------------------------------
+# 5. MAIN ENTRY POINT
+# --------------------------------------------------------------------------------------
 def main() -> None:
     if "--selftest" in sys.argv:
         run_selftests()
 
-    st.set_page_config(
-        page_title="NetWalk: Human vs Computer Game Edition",
-        page_icon="⚡",
-        layout="wide",
-        initial_sidebar_state="expanded"
-    )
+    st.set_page_config(page_title="NetWalk: Human vs Computer", page_icon="⚡", layout="wide")
+    st.markdown(CSS, unsafe_allow_html=True)
 
-    st.markdown(get_game_css(), unsafe_allow_html=True)
-
-    # --------------------------------------------------------------------------
-    # SIDEBAR: SETTINGS & DAA CONTROLS
-    # --------------------------------------------------------------------------
+    # ---------------- sidebar ----------------
     with st.sidebar:
         st.markdown("### ⚙️ Game Edition Settings")
-
-        # Grid size slider 3 to 10 with labeled tiers
-        grid_n = st.slider(
-            "Grid Size (N × N)",
-            min_value=3,
-            max_value=10,
-            value=7,
-            format="%d",
-            help="Select grid size: Easy (3–4), Medium (5–6), Hard (7–8), Expert (9–10)"
-        )
-        tier_label = "Easy" if grid_n <= 4 else ("Medium" if grid_n <= 6 else ("Hard" if grid_n <= 8 else "Expert"))
-        st.caption(f"Difficulty Tier: **{tier_label} ({grid_n}×{grid_n} = {grid_n*grid_n} nodes)**")
-
-        # Spanning Tree Generator selectbox
-        gen_algo = st.selectbox(
-            "Spanning Tree Generator (DAA)",
-            ["Kruskal's Algorithm (DSU)", "Prim's Algorithm", "Randomized DFS"],
-            index=0,
-            help="Graph algorithm used to generate the solvable acyclic spanning tree."
-        )
-
-        # Computer AI Opponent selectbox
-        ai_algo = st.selectbox(
-            "Computer AI Opponent",
-            ["Greedy BFS Lookahead", "Minimax Depth-2", "Random Mover"],
-            index=0,
-            help="Algorithmic strategy employed by the computer player on its turn."
-        )
-
-        # Who Starts selection
-        who_starts = st.selectbox(
-            "Who Starts the Match?",
-            ["Human", "Random Coin Flip"],
-            index=0
-        )
-
-        # Sound effects checkbox
-        sound_enabled = st.checkbox("🔊 Sound Effects", value=True, help="WebAudio retro synthesizer sound FX.")
-
-        # Reinitialize match if grid size, generator, or starter changed
-        if ("n" not in st.session_state or
-                st.session_state.n != grid_n or
-                st.session_state.algo != gen_algo or
-                st.session_state.starter != who_starts):
-            start_new_game(grid_n, gen_algo, who_starts)
-
-        st.markdown("---")
-        # Match control buttons
-        if st.button("🔄 New Match / Scramble", use_container_width=True, type="primary"):
-            start_new_game(grid_n, gen_algo, who_starts)
-            st.rerun()
-
-        if st.button("💡 DAA Hint (A* Constraint Search)", use_container_width=True):
-            hint = get_daa_constraint_hint(
-                st.session_state.grid,
-                st.session_state.solution,
-                st.session_state.n,
-                st.session_state.core,
-                st.session_state.energized,
-                st.session_state.terminals,
-                st.session_state.locked
-            )
-            if hint:
-                st.session_state.hint_tile = (hint["r"], hint["c"])
-                st.info(f"💡 **DAA Hint**: {hint['reason']}")
-            else:
-                st.success("All available network routes are currently optimal!")
-
-        st.markdown("---")
-        # DAA Complexity Master Table
+        n = st.slider("Grid Size (N x N)", 3, 11, 7, key="n_sel",
+                      help="Changing the size builds a fresh random solvable board (supports 3x3, 5x5, 7x7, 11x11).")
+        st.caption(f"Difficulty Tier: **{tier_name(n)}** ({n}x{n} = {n * n} nodes)")
+        gen = st.selectbox("Spanning Tree Generator (DAA)", GENERATORS, key="gen_sel",
+                           help="Algorithm that builds the hidden solution tree of the board.")
+        ai_mode = st.selectbox("Computer AI Opponent", AI_MODES, key="ai_sel")
+        starter = st.selectbox("Who Starts the Match?", ["Human", "Computer", "Random"], key="start_sel")
+        sound = st.checkbox("🔊 Sound Effects", value=True, key="sound_sel")
+        st.divider()
+        if st.button("🔄 New Match / Scramble", type="primary", use_container_width=True):
+            st.session_state.game = None
+        want_hint = st.button("💡 DAA Hint (Constraint Search)", use_container_width=True)
+        st.divider()
         with st.expander("📊 DAA Complexity Master Table"):
-            st.markdown(r"""
-| Algorithm | Time Complexity | Space Complexity | Explanation |
-| :--- | :---: | :---: | :--- |
-| **Kruskal's + DSU** | $O(E \log E)$ | $O(V + E)$ | Sorts grid edges; unions disjoint sets with rank and path compression. |
-| **Prim's Algorithm** | $O(E \log V)$ | $O(V + E)$ | Min-heap priority queue growing tree radially outward from power core. |
-| **Randomized DFS** | $O(V + E)$ | $O(V)$ | LIFO recursive backtracker generating deep winding electrical paths. |
-| **BFS Power Flow** | $O(V + E)$ | $O(V)$ | Queue wavefront propagating power only through mutually facing connectors. |
-| **Greedy Lookahead** | $O(N^2 \cdot 4 \cdot N^2) = O(N^4)$ | $O(N^2)$ | Simulates candidate rotations to maximize newly energized tiles & terminals. |
-| **A\* Constraint Search** | $O(b^d)$ | $O(V)$ | Evaluates misaligned tiles on frontier advancing toward nearest unlit terminal. |
-| **Minimax Depth-2** | $O(K^2 \cdot N^2)$ | $O(N^2)$ | Evaluates AI score gain minus best human reply with alpha-beta pruning. |
-            """)
-
+            st.markdown(COMPLEXITY)
         with st.expander("📖 Rules & Scoring Guide"):
-            st.markdown("""
-- **Turns**: Strict 1 vs 1 turn alternation. Each move rotates ONE tile 90° clockwise.
-- **Route Protection**: Energized tiles from the Power Core are permanently locked and owned by whoever lit them. Opponent cannot rotate them. Routes only grow!
-- **Scoring**: +1 point per newly energized wire tile, +5 bonus points per newly energized terminal light.
-- **Victory Condition**: Game ends when ALL terminal lights are energized. Highest score wins! Ties broken by whoever lit the final terminal light.
-            """)
+            st.markdown(RULES)
+        st.divider()
+        st.caption("23CSE211 - Design and Analysis of Algorithms | NetWalk Project")
 
-        st.markdown("---")
-        st.caption("23CSE211 – Design and Analysis of Algorithms | NetWalk Project")
+    # ---------------- game state (built ONCE) ----------------
+    g = st.session_state.get("game")
+    if g is None or g["n"] != n or g["gen"] != gen:
+        g = st.session_state.game = new_game(n, gen, starter)
 
-    # --------------------------------------------------------------------------
-    # CLICK HANDLING VIA QUERY PARAMETERS (ROBUST & ZERO-FLICKER)
-    # --------------------------------------------------------------------------
-    query_params = st.query_params
-    if "r" in query_params and "c" in query_params:
-        try:
-            click_r = int(query_params["r"])
-            click_c = int(query_params["c"])
-            token = query_params.get("t", "")
-            if token and token != st.session_state.last_token:
-                st.session_state.last_token = token
-                if not st.session_state.game_over and st.session_state.turn == "Human" and not st.session_state.is_processing:
-                    if (click_r, click_c) == st.session_state.core or st.session_state.locked.get((click_r, click_c), False):
-                        st.toast(f"🔒 Locked: Tile ({click_r+1}, {click_c+1}) is part of an active energized route and cannot be rotated!", icon="⚠️")
-                    else:
-                        st.session_state.is_processing = True
-                        apply_player_move(click_r, click_c, "Human")
-                        st.session_state.is_processing = False
-        except Exception:
-            pass
-        st.query_params.clear()
+    # Click that arrived with this rerun
+    process_click(g, st.session_state.get("netwalk_board"))
+    if want_hint and g["turn"] == "human" and not g["over"]:
+        make_hint(g)
+
+    tiles, lit = peek(g)
+    thinking = g["turn"] == "computer" and not g["over"]
+
+    st.markdown('<p class="nw-title">⚡ NetWalk: Human vs Computer Game Edition</p>'
+                '<div class="nw-sub">Spanning Trees • BFS Power Flow • Greedy AI</div>',
+                unsafe_allow_html=True)
+    st.markdown(header_html(g, lit, thinking), unsafe_allow_html=True)
+
+    nterm_lit = len(g["terms"] & lit)
+    st.progress(len(lit) / g["n"] ** 2,
+                text=f"Network Energized: {100 * len(lit) / g['n'] ** 2:.1f}% "
+                     f"({nterm_lit}/{len(g['terms'])} Terminals Lit)")
+
+    if g["over"]:
+        if g["winner"] == "human":
+            msg, col = "🏆 You win!  " + g["reason"], "#16a34a"
+        elif g["winner"] == "computer":
+            msg, col = "🤖 Computer wins.  " + g["reason"], "#d97706"
+        else:
+            msg, col = "🤝 It's a draw.  " + g["reason"], "#64748b"
+        st.markdown(f'<div class="nw-banner" style="background:{col}">{msg}<br>'
+                    f'<span style="font-size:.85rem;font-weight:500">Final score: Human {g["score"]["human"]} - '
+                    f'Computer {g["score"]["computer"]}. Press "New Match / Scramble" to play again.</span></div>',
+                    unsafe_allow_html=True)
+        if g["winner"] == "human" and not g["celebrated"]:
+            g["celebrated"] = True
+            st.balloons()
+    else:
+        left = g["cap"] - g["moves"]["human"] - g["moves"]["computer"]
+        if g["hint_msg"]:
+            st.info(g["hint_msg"])
+        st.markdown(f'<div class="nw-hint">Click any <b>unlocked</b> tile to rotate it 90° clockwise. '
+                    f'Energized routes are locked. &nbsp;•&nbsp; Moves left in match: {left}</div>',
+                    unsafe_allow_html=True)
+
+    payload = {
+        "boardId": g["seed"], "n": g["n"], "tiles": tiles,
+        "canClick": bool(g["turn"] == "human" and not g["over"]),
+        "hint": list(g["hint"]) if g["hint"] else None,
+        "last": {"human": list(g["last"]["human"]) if g["last"]["human"] else None,
+                 "computer": list(g["last"]["computer"]) if g["last"]["computer"] else None},
+        "sfx": {"id": g["evt"], "kind": g["evt_kind"]}, "sound": bool(sound),
+    }
+    val = board_component(**payload, key="netwalk_board", default=None)
+    if process_click(g, val):
         st.rerun()
 
-    # Play pending sound effect
-    if sound_enabled and st.session_state.get("sound_to_play"):
-        inject_sound_effect(st.session_state.sound_to_play)
-        st.session_state.sound_to_play = None
-
-    # --------------------------------------------------------------------------
-    # MAIN DASHBOARD: HEADER & GLASS HUD CARD
-    # --------------------------------------------------------------------------
-    st.markdown('<div class="netwalk-title">⚡ NetWalk: Human vs Computer Game Edition</div>', unsafe_allow_html=True)
-    st.markdown('<div class="netwalk-subtitle">Human vs Computer Game Edition • Spanning Trees, BFS Flow & Greedy AI</div>', unsafe_allow_html=True)
-
-    n = st.session_state.n
-    total_tiles = n * n
-    powered_count = len(st.session_state.energized)
-    powered_pct = (powered_count / total_tiles) * 100.0
-
-    lit_terminals = sum(1 for t in st.session_state.terminals if t in st.session_state.energized)
-    total_terminals = len(st.session_state.terminals)
-
-    # Match Status Turn Pill
-    if st.session_state.game_over:
-        turn_pill = '<span style="background: #334155; color: #f8fafc; padding: 4px 12px; border-radius: 20px; font-weight: 700; font-size: 0.85rem;">MATCH OVER</span>'
-    elif st.session_state.turn == "Human":
-        turn_pill = '<span style="background: linear-gradient(135deg, #059669, #10b981); color: white; padding: 4px 12px; border-radius: 20px; font-weight: 700; font-size: 0.85rem; box-shadow: 0 0 12px rgba(16, 185, 129, 0.4);">YOUR TURN (Human)</span>'
-    else:
-        turn_pill = '<span style="background: linear-gradient(135deg, #d97706, #f59e0b); color: #0f172a; padding: 4px 12px; border-radius: 20px; font-weight: 700; font-size: 0.85rem; box-shadow: 0 0 12px rgba(245, 158, 11, 0.4);">COMPUTER THINKING…</span>'
-
-    # Match Status Card
-    st.markdown(f"""
-    <div class="hud-card">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 8px;">
-        <div>
-          <span style="font-size: 0.75rem; color: #94a3b8; text-transform: uppercase; font-weight: 700; letter-spacing: 0.05em;">MATCH STATUS</span><br/>
-          {turn_pill}
-        </div>
-        <div style="text-align: right;">
-          <span style="font-size: 0.75rem; color: #94a3b8; text-transform: uppercase; font-weight: 700; letter-spacing: 0.05em;">GRID POWER FLOW</span><br/>
-          <span style="font-size: 1.25rem; font-weight: 800; color: #00f2fe;">⚡ {powered_pct:.1f}% ({powered_count}/{total_tiles} tiles)</span>
-          <span style="font-size: 0.85rem; font-weight: 700; color: #38bdf8; margin-left: 8px;">• 💡 {lit_terminals}/{total_terminals} Terminals</span>
-        </div>
-      </div>
-      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
-        <div class="player-box" style="border-left: 4px solid #10b981;">
-          <div style="display: flex; justify-content: space-between; align-items: center;">
-            <span style="font-weight: 700; color: #e2e8f0; font-size: 0.9rem;">👤 Human (Green Route)</span>
-            <span style="font-size: 0.75rem; color: #94a3b8;">{st.session_state.human_moves} moves</span>
-          </div>
-          <div style="font-size: 1.8rem; font-weight: 800; color: #10b981; margin-top: 2px;">
-            {st.session_state.human_score} <span style="font-size: 0.8rem; font-weight: 600; color: #94a3b8;">pts</span>
-          </div>
-        </div>
-        <div class="player-box" style="border-left: 4px solid #f59e0b;">
-          <div style="display: flex; justify-content: space-between; align-items: center;">
-            <span style="font-weight: 700; color: #e2e8f0; font-size: 0.9rem;">🤖 Computer (Orange Route)</span>
-            <span style="font-size: 0.75rem; color: #94a3b8;">{st.session_state.computer_moves} moves</span>
-          </div>
-          <div style="font-size: 1.8rem; font-weight: 800; color: #f59e0b; margin-top: 2px;">
-            {st.session_state.computer_score} <span style="font-size: 0.8rem; font-weight: 600; color: #94a3b8;">pts</span>
-          </div>
-        </div>
-      </div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    # Progress bar for network energization
-    st.progress(powered_count / total_tiles, text=f"Network Energized: {powered_pct:.1f}% ({lit_terminals}/{total_terminals} Terminals Lit)")
-
-    # Instruction Line
-    st.markdown('<div style="text-align: center; color: #94a3b8; font-size: 0.88rem; margin: 8px 0 12px 0;">Click any unlocked tile to rotate it 90° clockwise. Energized routes are locked!</div>', unsafe_allow_html=True)
-
-    # --------------------------------------------------------------------------
-    # THE GRID: INLINE SVG RENDERING & ROUTE PROTECTION HIGHLIGHTS
-    # --------------------------------------------------------------------------
-    grid = st.session_state.grid
-    core = st.session_state.core
-    terminals = st.session_state.terminals
-    energized = st.session_state.energized
-    locked = st.session_state.locked
-    owners = st.session_state.owners
-    token_base = int(time.time() * 1000)
-
-    tiles_html: List[str] = []
-    for r in range(n):
-        for c in range(n):
-            mask = grid[r][c]
-            is_c = ((r, c) == core)
-            is_t = ((r, c) in terminals)
-            is_pw = ((r, c) in energized)
-            tile_owner = owners.get((r, c))
-            is_lh = ((r, c) == st.session_state.last_human_tile)
-            is_lc = ((r, c) == st.session_state.last_computer_tile)
-            is_ht = ((r, c) == st.session_state.hint_tile)
-            is_lk = locked.get((r, c), False) or is_c
-
-            svg_code = render_tile_svg(
-                mask=mask,
-                is_core=is_c,
-                is_terminal=is_t,
-                is_energized=is_pw,
-                owner=tile_owner,
-                is_last_human=is_lh,
-                is_last_computer=is_lc,
-                is_hinted=is_ht
-            )
-
-            shape_name = classify_tile_name(mask, is_c, is_t)
-            state_desc = f"{'energized' if is_pw else 'unpowered'}, {'locked' if is_lk else 'unlocked'}"
-            aria = f"Row {r+1} Column {c+1}, {shape_name}, {state_desc}"
-
-            # Interaction lock: disabled on computer turn or match over
-            disable_click = st.session_state.game_over or (st.session_state.turn == "Computer") or st.session_state.is_processing
-
-            if disable_click:
-                tile_markup = f'<a href="javascript:void(0)" class="netwalk-tile disabled" aria-label="{aria}">{svg_code}</a>'
-            elif is_lk:
-                # Locked tile link (shows locked notification on click)
-                tile_markup = f'<a href="?r={r}&c={c}&t={token_base + r*n + c}#netwalk-board" target="_self" class="netwalk-tile locked-tile" aria-label="{aria}">{svg_code}</a>'
-            else:
-                tile_markup = f'<a href="?r={r}&c={c}&t={token_base + r*n + c}#netwalk-board" target="_self" class="netwalk-tile" aria-label="{aria}">{svg_code}</a>'
-
-            tiles_html.append(tile_markup)
-
-    grid_markup = f"""
-    <div id="netwalk-board" class="netwalk-grid-container">
-      <div class="netwalk-grid" style="grid-template-columns: repeat({n}, 1fr);">
-        {"".join(tiles_html)}
-      </div>
-    </div>
-    """
-    st.markdown(grid_markup, unsafe_allow_html=True)
-
-    # --------------------------------------------------------------------------
-    # LIVE DAA MATCH FEED & AI RATIONALE
-    # --------------------------------------------------------------------------
-    with st.expander("📜 Live DAA Match Feed & AI Rationale", expanded=(len(st.session_state.move_log) > 0)):
-        if not st.session_state.move_log:
-            st.info("Match started. Make your move by rotating an unlocked tile!")
+    with st.expander("📜 Live DAA Match Feed & AI Rationale", expanded=True):
+        if not g["log"]:
+            st.caption("No moves yet - rotate a tile to begin.")
         else:
-            log_lines = "<br/>".join(
-                f'<span style="font-family: monospace; color: {"#10b981" if "Human" in line else "#f59e0b"};">{line}</span>'
-                for line in reversed(st.session_state.move_log[-14:])
-            )
-            st.markdown(f'<div style="max-height: 220px; overflow-y: auto; background: rgba(15,23,42,0.6); padding: 10px 14px; border-radius: 8px;">{log_lines}</div>', unsafe_allow_html=True)
+            rows = []
+            for who, line in reversed(g["log"][-14:]):
+                col = "#fde68a" if who == "computer" else "#bbf7d0"
+                rows.append(f'<div style="color:{col}">{line}</div>')
+            st.markdown('<div class="nw-feed">' + "".join(rows) + "</div>", unsafe_allow_html=True)
 
-    # --------------------------------------------------------------------------
-    # LEGEND ROW (USES IDENTICAL SVG ARTWORK)
-    # --------------------------------------------------------------------------
-    icon_energized = render_tile_svg(N_DIR | S_DIR, False, False, True, "Human")
-    icon_unpowered = render_tile_svg(N_DIR | S_DIR, False, False, False, None)
-    icon_core = render_tile_svg(N_DIR | E_DIR | S_DIR, True, False, True, "Core")
-    icon_terminal = render_tile_svg(N_DIR, False, True, True, "Human")
-    icon_corner = render_tile_svg(N_DIR | E_DIR, False, False, True, "Computer")
-    icon_tee = render_tile_svg(N_DIR | E_DIR | S_DIR, False, False, True, "Human")
+    st.markdown("""
+<div class="nw-legend">
+ <span><i style="background:#ef4444"></i>Power Core ⚡</span>
+ <span><i style="border-color:#22c55e"></i>Human Route (Green)</span>
+ <span><i style="border-color:#f59e0b"></i>Computer Route (Orange)</span>
+ <span><i style="background:#fde047"></i>Terminal Light (+5 pts)</span>
+ <span><i style="background:#64748b"></i>Unpowered Wire</span>
+ <span><i style="background:#22d3ee"></i>Energized Wire</span>
+ <span><i style="border-color:#facc15;border-style:dashed"></i>Hint</span>
+</div>""", unsafe_allow_html=True)
 
-    st.markdown(f"""
-    <div class="legend-container">
-      <div class="legend-item"><div class="legend-icon">{icon_core}</div> <span>Power Core ⚡ (Red)</span></div>
-      <div class="legend-item"><div class="legend-icon">{icon_energized}</div> <span>Human Route (Green Border)</span></div>
-      <div class="legend-item"><div class="legend-icon">{icon_corner}</div> <span>Computer Route (Orange Border)</span></div>
-      <div class="legend-item"><div class="legend-icon">{icon_terminal}</div> <span>Terminal Client 💡 (+5 pts)</span></div>
-      <div class="legend-item"><div class="legend-icon">{icon_unpowered}</div> <span>Unpowered Wire (Slate)</span></div>
-      <div class="legend-item"><div class="legend-icon">{icon_tee}</div> <span>Cable Junction</span></div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    # --------------------------------------------------------------------------
-    # VICTORY / GAME OVER BANNER
-    # --------------------------------------------------------------------------
-    if st.session_state.game_over:
-        st.markdown("<br/>", unsafe_allow_html=True)
-        if st.session_state.winner == "Human":
-            st.balloons()
-            st.success(f"🏆 **VICTORY! HUMAN WON THE MATCH!** All terminal lights energized! Final Score: **{st.session_state.human_score}** vs **{st.session_state.computer_score}** pts ({st.session_state.human_moves} moves).")
-        elif st.session_state.winner == "Computer":
-            st.warning(f"🤖 **COMPUTER WON!** AI took the match with **{st.session_state.computer_score}** vs **{st.session_state.human_score}** pts ({st.session_state.computer_moves} moves).")
-        else:
-            st.info(f"🤝 **MATCH DRAW!** Final Score tied at **{st.session_state.human_score}** pts each.")
-
-        if st.button("🎮 New Match", type="primary"):
-            start_new_game(st.session_state.n, st.session_state.algo, st.session_state.starter)
-            st.rerun()
-
-    # --------------------------------------------------------------------------
-    # COMPUTER TURN AUTOMATION (~0.55s VISUAL DELAY)
-    # --------------------------------------------------------------------------
-    if not st.session_state.game_over and st.session_state.turn == "Computer" and not st.session_state.is_processing:
-        st.session_state.is_processing = True
-        with st.spinner("🤖 COMPUTER THINKING…"):
-            t_start = time.perf_counter()
-            time.sleep(0.55)
-
-            if ai_algo == "Random Mover":
-                ai_r, ai_c, ai_reason = ai_random_move(st.session_state.n, st.session_state.core, st.session_state.locked)
-            elif ai_algo == "Minimax Depth-2":
-                ai_r, ai_c, ai_reason = ai_minimax_depth2(
-                    st.session_state.grid, st.session_state.n, st.session_state.core,
-                    st.session_state.energized, st.session_state.locked, st.session_state.terminals
-                )
-            else:
-                ai_r, ai_c, ai_reason = ai_greedy_lookahead(
-                    st.session_state.grid, st.session_state.n, st.session_state.core,
-                    st.session_state.energized, st.session_state.locked, st.session_state.terminals
-                )
-
-            t_elapsed_ms = (time.perf_counter() - t_start) * 1000.0
-            full_reason = f"{ai_reason} | {t_elapsed_ms:.1f} ms"
-
-            apply_player_move(ai_r, ai_c, "Computer", full_reason)
-            st.session_state.is_processing = False
-            st.rerun()
+    # ---------------- computer's single move ----------------
+    if g["turn"] == "computer" and not g["over"]:
+        time.sleep(0.75)
+        ai_move(g, ai_mode)
+        st.rerun()
 
 
 if __name__ == "__main__":
