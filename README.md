@@ -1,4 +1,4 @@
-# 🧩 NETWALK – Human vs Computer (DAA)
+# 🧩 NETWALK – Human vs Computer GAME
 
 A Python-based interactive puzzle game built using Tkinter, demonstrating core concepts of Design and Analysis of Algorithms (DAA) such as Graphs, DFS, BFS, and Greedy Algorithms.
 
